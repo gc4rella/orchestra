@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { join } from "node:path";
-import { dependencyKey } from "./git.ts";
+import { dependencyKey, trackedFilesClean } from "./git.ts";
 
 /** Installed dependency trees kept per run; older ones are removed beyond this many. */
 export const MAX_DEPENDENCY_SNAPSHOTS = 3;
@@ -40,12 +40,15 @@ export function createDependencyCache(dirFor: (runId: string) => string) {
       return key;
     },
 
-    /** Keeps the tree a passing check used, unless its manifests changed during the check. */
+    /** Keeps the tree a passing check used, unless the check changed tracked files or the manifests. */
     async store(runId: string, cwd: string, key: string) {
       const source = join(cwd, "node_modules");
       const dir = dirFor(runId);
       const snapshot = join(dir, key);
       if (!existsSync(source) || existsSync(snapshot) || await dependencyKey(cwd).catch(() => null) !== key) return;
+      // The key reads the index, so a check that edited tracked files (manifests included) is never kept;
+      // such a check is rejected as having changed its revision anyway.
+      if (!await trackedFilesClean(cwd).catch(() => false)) return;
       mkdirSync(dir, { recursive: true });
       const scratch = join(dir, `.partial-${crypto.randomUUID()}`);
       try {
