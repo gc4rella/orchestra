@@ -281,3 +281,19 @@ test("checks in fresh candidate and acceptance checkouts reuse the dependencies 
   await wait(() => db.getRun(run.id)?.status === "completed");
   expect((await Bun.file(installs).text()).trim().split("\n")).toEqual(["fresh", "reused", "reused"]);
 });
+
+test("the timeline reports how long each check and agent call took", async () => {
+  const { db, scheduler, run, wait } = await fixture((dev) => ({
+    summary: "Timed", stage: "build", lessons: "", verify: "true", tasks: [planTask("a", dev)],
+  }), async (inv) => {
+    await Bun.write(join(inv.cwd, "a.txt"), "a");
+    return { ok: true, text: "implemented" };
+  });
+  scheduler.approve(run.id);
+  await wait(() => db.getRun(run.id)?.status === "completed");
+  const task = db.listTasks(run.id)[0]!;
+  const taskLog = db.listLogs(run.id, task.id).map((entry) => entry.text);
+  expect(taskLog).toContainEqual(expect.stringMatching(/^Dev's work call finished in \d+s$/));
+  expect(taskLog.filter((text) => /^Check `true` passed in \d+s$/.test(text))).toHaveLength(2);
+  expect(db.listLogs(run.id, null).map((entry) => entry.text)).toContainEqual(expect.stringMatching(/^Boss's initial planning call finished in \d+s$/));
+});

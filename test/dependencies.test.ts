@@ -72,7 +72,7 @@ test("changed lockfiles, existing installs and unignored node_modules are never 
   expect(await dependencyKey(await noPackage.checkout("first"))).toBeNull();
 });
 
-test("a tree whose manifests changed during the check is not kept, and old snapshots are pruned", async () => {
+test("a tree whose check changed manifests or tracked files is not kept, and old snapshots are pruned", async () => {
   const p = await project({ "package.json": '{"name":"app"}', ".gitignore": "node_modules/\n" });
   const first = await p.checkout("first");
   const key = (await p.cache.seed("run", first))!;
@@ -81,6 +81,14 @@ test("a tree whose manifests changed during the check is not kept, and old snaps
   await commitAll(first, "edited during check");
   await p.cache.store("run", first, key);
   expect(existsSync(join(p.cacheDir, key))).toBe(false);
+
+  // An unstaged manifest edit keeps the index key unchanged, so it must be rejected separately.
+  const dirty = await p.checkout("dirty");
+  const dirtyKey = (await p.cache.seed("run", dirty))!;
+  await install(dirty, "installed");
+  await Bun.write(join(dirty, "package.json"), '{"name":"unstaged"}');
+  await p.cache.store("run", dirty, dirtyKey);
+  expect(existsSync(join(p.cacheDir, dirtyKey))).toBe(false);
 
   for (let version = 0; version <= MAX_DEPENDENCY_SNAPSHOTS; version++) {
     await Bun.write(join(p.repo, "package.json"), `{"name":"app","version":"${version}"}`);

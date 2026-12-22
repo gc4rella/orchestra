@@ -23,6 +23,7 @@ import { captureArtifacts, missingArtifacts, restoreArtifacts } from "./artifact
 import { configurationFingerprint, runtimeManifest } from "./manifests.ts";
 import { createCallSlots } from "./concurrency.ts";
 import { createDependencyCache } from "./dependencies.ts";
+import { formatDuration } from "../shared/format.ts";
 import { handoffJsonSchema, workerHandoff } from "./handoff.ts";
 import { knownTaskAuthors } from "./audit.ts";
 import { MAX_GLOBAL_WORKERS, MAX_PROVIDER_WORKERS, chooseReviewer, mergeRequirements, parallelism, recommendStrategy, requirementStatus, tasksOverlap } from "./delivery.ts";
@@ -53,6 +54,8 @@ export const MAX_FIX_ROUNDS = 2;
 export const MAX_RATE_LIMIT_RETRIES = 5;
 /** At most a baseline replay and an isolated-task replay after an integration failure. */
 export const MAX_INTEGRATION_PROBES = 2;
+/** Extra Director calls when an answer can't be used (a failed call, invalid JSON, a plan that breaks the rules). */
+export const MAX_PLAN_RETRIES = 1;
 const INTEGRATION_PROBE_TIMEOUT_MS = 30_000;
 
 type Options = {
@@ -118,9 +121,12 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     return record;
   };
   const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+  /** Slot waits are only worth reporting when they are noticeable. */
+  const waited = (ms: number, slot: string) => ms >= 5_000 ? `, after waiting ${formatDuration(ms)} for a free ${slot} slot` : "";
   const dependencies = createDependencyCache((runId) => join(worktreeRoot, runId, ".dependencies"));
-  const runCheckFor = async (runId: string, cwd: string, command: string, signal: AbortSignal, timeoutMs: number) => {
+  const runCheckFor = async (runId: string, taskId: string | null, cwd: string, command: string, signal: AbortSignal, timeoutMs: number) => {
     proceed(runId);
+    const queuedAt = now();
     const requestId = crypto.randomUUID();
     const waiting = new AbortController();
     pendingAcquisitions.set(requestId, { runId, controller: waiting, chat: false });
@@ -129,9 +135,11 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     finally { pendingAcquisitions.delete(requestId); }
     try {
       proceed(runId);
+      const startedAt = now();
       const key = await dependencies.seed(runId, cwd);
       const result = await runCheck(cwd, command, signal, timeoutMs);
       if (result.ok && key && !signal.aborted) await dependencies.store(runId, cwd, key);
+      if (!signal.aborted) logger(runId, taskId)("system", `Check \`${command.length > 80 ? `${command.slice(0, 79)}…` : command}\` ${result.ok ? "passed" : "failed"} in ${formatDuration(now() - startedAt)}${waited(startedAt - queuedAt, "check")}`);
       return result;
     } finally { release(); }
   };
@@ -252,7 +260,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
         && group.every((member) => !missingArtifacts(cwd, member.artifacts).length);
       if (requirement.kind === "command") {
         logger(runId, taskId)("system", `Checking requirements ${group.map((r) => r.id).join(", ")}: ${requirement.check}`);
-        check = shared ? { ...checked!, durationMs: 0 } : { command: requirement.check, ...await runCheckFor(runId, cwd, requirement.check, signal, run.timeouts.checkMs) };
+        check = shared ? { ...checked!, durationMs: 0 } : { command: requirement.check, ...await runCheckFor(runId, taskId, cwd, requirement.check, signal, run.timeouts.checkMs) };
       } else {
         const selected = reviewers.get(requirement.id)!;
         const reviewer = selected.agent;
@@ -467,6 +475,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
         void guardQuota(runId, inv.agent, chat).catch(() => {}).finally(() => { checking = false; });
       }, quotaPollMs);
       poll.unref();
+      const invokedAt = now();
       res = await runAgent({ ...inv, transport, timeoutMs: run.timeouts.agentMs, nativeDelegation: false, prompt,
         onControl: (control) => {
           if (control && !chat) controls.set(invocationId, { runId, taskId, agentId: inv.agent.id, control });
@@ -491,6 +500,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
       }
       audit({ kind: "invocation-finished", runId, taskId, invocationId, status: res.ok ? "completed" : "failed", usage: res.usage ?? null, error: res.ok ? null : res.error ?? "Invocation failed", ...(skillClaims ? { skillClaims } : {}) });
       auditFinished = true;
+      if (!chat) logger(runId, taskId)("system", `${inv.agent.name}'s ${(purpose?.startsWith("director-") ? `${purpose.slice(9)} planning` : purpose ?? inv.mode).replaceAll("-", " ")} call ${res.ok ? "finished" : "failed"} in ${formatDuration(now() - invokedAt)}${waited(slotAcquiredAt - queuedAt, "agent")}`);
       emit(res.ok ? "completed" : "failed", res.ok ? "Invocation completed" : res.error ?? "Invocation failed", invocationId);
     } catch (e) {
       if (auditStarted && !auditFinished) audit({ kind: "invocation-finished", runId, taskId, invocationId, status: "failed", usage: null, error: errorText(e) });
@@ -606,7 +616,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
         log("system", `Running the verify command on the merged build: ${verify}`);
         const started = now();
         const commit = await headCommit(cwd);
-        let res = await runCheckFor(runId, cwd, verify, signal, run.timeouts.checkMs);
+        let res = await runCheckFor(runId, null, cwd, verify, signal, run.timeouts.checkMs);
         if (signal.aborted) return;
         try { await assertWorktreeRevision(cwd, commit); } catch (e) { res = { ok: false, output: `${res.output}\n${errorText(e)}` }; }
         log(res.ok ? "system" : "error", `Verify command ${res.ok ? "passed" : "failed"}:\n${res.output.trim()}`);
@@ -647,11 +657,22 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
 
       const what = { initial: "the plan", build: "the build plan", recover: "a recovery plan", fix: "the verification", improve: "the next improvement" }[purpose];
       log("system", revision ? `Director is revising ${what}…` : purpose === "fix" ? "Director is verifying the build…" : `Director is drafting ${what}…`);
-      proceed(runId);
-      const next = await invokeDirector(metered(runId, null, undefined, `director-${purpose}`), {
-        director, roster, goal: run.prompt, cwd, rules, onLog: log, signal,
-        context: { purpose, stage, tasks: tasks.filter((t) => t.status !== "superseded").map(brief), history: run.history, verify, checkCommand: run.checkCommand, check, finalRound, revision, delivery: run.delivery, requirements: run.requirements, acceptance: JSON.stringify(run.requirements.map((r) => ({ id: r.id, status: requirementStatus(r, db.listEvidence(runId), mustRun(runId).acceptedCommit) }))) },
-      });
+      let next: Plan | undefined;
+      let rejected: string | undefined;
+      for (let attempt = 0; !next; attempt++) {
+        proceed(runId);
+        try {
+          next = await invokeDirector(metered(runId, null, undefined, `director-${purpose}`), {
+            director, roster, goal: run.prompt, cwd, rules, onLog: log, signal,
+            context: { purpose, stage, tasks: tasks.filter((t) => t.status !== "superseded").map(brief), history: run.history, verify, checkCommand: run.checkCommand, check, finalRound, revision, rejected, delivery: run.delivery, requirements: run.requirements, acceptance: JSON.stringify(run.requirements.map((r) => ({ id: r.id, status: requirementStatus(r, db.listEvidence(runId), mustRun(runId).acceptedCommit) }))) },
+          });
+        } catch (e) {
+          // One unusable answer shouldn't fail the whole run; a pause or cancel requested meanwhile still wins.
+          if (signal.aborted || !(e instanceof PlanError) || attempt >= MAX_PLAN_RETRIES || mustRun(runId).status !== "planning") throw e;
+          rejected = errorText(e);
+          log("error", `${rejected}\nAsking the Director again (${attempt + 2} of ${MAX_PLAN_RETRIES + 1}).`);
+        }
+      }
       if (signal.aborted) return;
       if (finalRound && next.tasks.length) {
         const open = next.tasks.map((t) => `- ${t.title}: ${t.description}`).join("\n");
@@ -999,7 +1020,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
               log("system", `Running the verify command: ${verify}`);
               const started = now();
               const commit = await headCommit(cwd);
-              let result = await runCheckFor(run.id, cwd, verify, signal, mustRun(run.id).timeouts.checkMs);
+              let result = await runCheckFor(run.id, task.id, cwd, verify, signal, mustRun(run.id).timeouts.checkMs);
               if (signal.aborted) throw new RunPaused();
               try { await assertWorktreeRevision(cwd, commit); } catch (e) { result = { ok: false, output: `${result.output}\n${errorText(e)}` }; }
               const check: CheckEvidence = { ...result, commit, durationMs: Math.max(0, now() - started), producer: "orchestra:task", command: verify };
@@ -1187,7 +1208,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     if (verify && (!state.check?.ok || state.check.command !== verify || state.check.commit !== state.candidateCommit)) {
       log("system", `Checking integration candidate ${state.candidateCommit}: ${verify}`);
       const started = now();
-      let result = await runCheckFor(run.id, cwd, verify, signal, mustRun(run.id).timeouts.checkMs);
+      let result = await runCheckFor(run.id, task.id, cwd, verify, signal, mustRun(run.id).timeouts.checkMs);
       if (signal.aborted) throw new RunPaused();
       try { await assertWorktreeRevision(cwd, state.candidateCommit); }
       catch (e) { result = { ok: false, output: `${result.output}\n${errorText(e)}` }; }
@@ -1236,7 +1257,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
         log("system", `Diagnosing integration: replaying ${revision.name} ${revision.commit}`);
         const latest = mustRun(run.id);
         const remaining = latest.limits ? latest.limits.maxDurationMs - elapsed(latest) : INTEGRATION_PROBE_TIMEOUT_MS;
-        let result = await runCheckFor(run.id, path, command, signal, Math.max(1, Math.min(INTEGRATION_PROBE_TIMEOUT_MS, remaining, latest.timeouts.checkMs)));
+        let result = await runCheckFor(run.id, task.id, path, command, signal, Math.max(1, Math.min(INTEGRATION_PROBE_TIMEOUT_MS, remaining, latest.timeouts.checkMs)));
         if (signal.aborted) throw new RunPaused();
         try { await assertWorktreeRevision(path, revision.commit); }
         catch (e) { result = { ok: false, output: `${result.output}\n${errorText(e)}` }; }

@@ -160,14 +160,7 @@ export function composeBrief(draft: Pick<RunDraft, "prompt" | "nonGoals">) {
   return nonGoals ? `${draft.prompt.trim()}\n\nNon-goals:\n${nonGoals}` : draft.prompt.trim();
 }
 
-/** "45s", "3m 05s", "1h 12m". */
-export function formatDuration(ms: number) {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${String(s % 60).padStart(2, "0")}s`;
-  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
-}
+export { formatDuration } from "../shared/format.ts";
 
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
