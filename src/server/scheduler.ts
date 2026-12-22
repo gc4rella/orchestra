@@ -1028,7 +1028,13 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
           case "work": {
             const current = mustRun(run.id);
             const fresh = !(task.session && task.feedback);
-            const kept = fresh && !task.iterations && task.attempt === 1 ? await keptWork(current) : [];
+            let kept = fresh && !task.iterations && task.attempt === 1 ? await keptWork(current) : [];
+            if (kept.length) {
+              // Reused files appear in this task's reviewed diff, so their authors count as this task's authors.
+              kept = kept.filter(({ task: source }) => !task.reviewerId || !authorsOf([source]).has(task.reviewerId));
+              const sources = [...authorsOf(kept.map(({ task: source }) => source))].filter((id) => id !== task.agentId && !task.previousAgentIds.includes(id));
+              if (sources.length) task = setTask(task.id, { previousAgentIds: [...task.previousAgentIds, ...sources] });
+            }
             const prompt = !fresh ? (task.iterations && !interrupted ? fixPrompt(task.feedback!) : retryPrompt(task.feedback!)) + taskContractPrompt(current, task) : workerPrompt(current, task, agent, reviewer, deps, verify, task.feedback, kept);
             const res = await metered(run.id, task.id, undefined, "work")({ agent, mode: "worker", prompt, cwd, schema: handoffJsonSchema, resume: task.session ?? undefined, onLog: log, signal });
             if (res.session) task = setTask(task.id, { session: res.session });
