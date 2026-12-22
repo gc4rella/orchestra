@@ -330,7 +330,7 @@ export function NewRun({ project }: { project?: string }) {
                   value={checkCommand}
                   disabled={busy}
                   onChange={(e) => setCheckCommand(e.target.value.replace(/[\r\n]/g, " "))}
-                  placeholder="bun install && bun test && bun run typecheck"
+                  placeholder="e.g. bun install && bun test && bun run typecheck"
                 />
               </label>
             )}

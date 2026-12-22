@@ -351,7 +351,7 @@ export function Agents() {
                 </p>
                 <SkillChips skills={director.skills} />
                 <span className="hint">
-                  Directs the runs of the teams it leads · You approve before execution
+                  Directs the runs of the teams it leads · Approves its own plans only in autonomous runs
                 </span>
               </div>
               {controls(director)}
@@ -424,10 +424,9 @@ export function Agents() {
                 </div>
                 <h3>{cardOpen(a)}</h3>
                 <p className="agent-role">{a.role}</p>
-                <p className="agent-skills">
-                  {a.expertise ||
-                    "Describe this agent’s expertise to help your Director assign the right work."}
-                </p>
+                {a.expertise
+                  ? <p className="agent-skills">{a.expertise}</p>
+                  : <p className="agent-skills hint">No expertise described yet. Open the agent to add one, so the Director knows what to assign it.</p>}
                 <SkillChips skills={a.skills} />
                 <p className="hint mono wrap">{agentSetup(a, runtimes)}</p>
                 <div className="agent-meta">
