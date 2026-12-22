@@ -354,6 +354,30 @@ test("migration 12 preserves legacy history and appends immutable invocation and
   raw.close();
 });
 
+test("migration 13 keeps recorded usage and starts unpriced tokens at zero", () => {
+  const path = join(dir, "usage-v13.db");
+  writeV0(path);
+  let db = openDb(path);
+  const taskId = db.listTasks("building")[0]!.id;
+  db.addUsage("building", taskId, { costUsd: 0.75, tokens: 300 });
+  db.close();
+  const previous = new Database(path);
+  previous.exec("ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; PRAGMA user_version = 12;");
+  previous.close();
+  db = openDb(path);
+  expect(db.getRun("building")).toMatchObject({ costUsd: 0.75, tokens: 300, unpricedTokens: 0 });
+  expect(db.getTask(taskId)).toMatchObject({ costUsd: 0.75, tokens: 300, unpricedTokens: 0 });
+  db.addUsage("building", taskId, { costUsd: null, tokens: 40 });
+  db.close();
+  db = openDb(path);
+  expect(db.getRun("building")).toMatchObject({ costUsd: 0.75, tokens: 340, unpricedTokens: 40 });
+  expect(db.getTask(taskId)).toMatchObject({ costUsd: 0.75, tokens: 340, unpricedTokens: 40 });
+  db.close();
+  const raw = new Database(path);
+  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(13);
+  raw.close();
+});
+
 test("audited statistics retain failed authors, attribute every caller's usage, and reject retry first-try credit", () => {
   const db = openDb(":memory:");
   const make = (name: string) => db.createAgent({ name, runtime: "claude-code", model: "fixture", effort: null, role: "Engineer", expertise: "", skills: [], instructions: null });
