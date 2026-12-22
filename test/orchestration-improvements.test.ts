@@ -75,7 +75,7 @@ test("generic and identical requirement checks share execution only within each 
   const run = await h.start();
   await h.finish(run.id);
   expect(checks).toHaveLength(3);
-  expect(checks.map((cwd) => basename(join(cwd, "..")))).toEqual([run.id, ".candidate", ".acceptance"]);
+  expect(checks.map((cwd) => cwd.includes("/.candidate/") ? ".candidate" : basename(join(cwd, "..")))).toEqual([run.id, ".candidate", ".acceptance"]);
   const receipts = h.db.listEvidence(run.id).filter((entry) => entry.producer === "orchestra:requirement");
   expect(receipts).toHaveLength(4);
   expect(receipts.every((entry) => entry.durationMs === 0 && entry.status === "passed")).toBe(true);

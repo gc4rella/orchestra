@@ -253,7 +253,7 @@ function PlanEditor({
           className="mono"
           maxLength={500}
           value={draft.verify}
-          placeholder="npm ci && npm test"
+          placeholder="npm install && npm test"
           onChange={(e) => onChange({ ...draft, verify: e.target.value })}
         />
       </label>

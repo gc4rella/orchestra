@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { DiffFile, FolderListing, WorkspaceCheck } from "../shared/types.ts";
 
 /** Commits are authored by Orchestra so they never depend on the user's git identity. */
@@ -446,4 +446,19 @@ export async function concludeMerge(cwd: string, files: string[]): Promise<boole
 export async function taskMergeCommit(cwd: string, start: string, message: string): Promise<string | null> {
   const commits = await git(cwd, "log", "--first-parent", "--merges", "--format=%H", "--fixed-strings", `--grep=${message}`, `${start}..HEAD`);
   return commits.split("\n").find(Boolean) ?? null;
+}
+
+const DEPENDENCY_MANIFESTS = new Set(["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", ".yarnrc.yml", "pnpm-lock.yaml", "pnpm-workspace.yaml", "bun.lock", "bun.lockb", ".npmrc"]);
+
+/**
+ * Identifies the committed package manifests and lockfiles of a checked revision, or null when the
+ * checkout has no root package.json or git doesn't ignore `node_modules` (so a copy could be committed).
+ */
+export async function dependencyKey(cwd: string): Promise<string | null> {
+  if ((await gitTry(cwd, "check-ignore", "-q", "node_modules/")).code !== 0) return null;
+  const listing = await git(cwd, "ls-files", "-s", "-z");
+  // Entries read "<mode> <blob> <stage>\t<path>", so equal keys mean identical manifests at identical paths.
+  const entries = listing.split("\0").filter((entry) => DEPENDENCY_MANIFESTS.has(basename(entry.slice(entry.indexOf("\t") + 1))));
+  if (!entries.some((entry) => entry.endsWith("\tpackage.json"))) return null;
+  return new Bun.CryptoHasher("sha256").update(entries.sort().join("\n")).digest("hex");
 }
