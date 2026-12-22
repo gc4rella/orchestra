@@ -1,7 +1,7 @@
 import { RateLimitFields } from "../components/RateLimitFields.tsx";
 import type { DeliveryPolicy, RateLimitPolicy, RunTimeouts } from "../../shared/types.ts";
 import { DEFAULT_RUN_TIMEOUTS, defaultDeliveryPolicy } from "../../shared/types.ts";
-import { DeliveryFields } from "../components/DeliveryFields.tsx";
+import { DELIVERY_PROFILES, DeliveryFields } from "../components/DeliveryFields.tsx";
 import { RunTimeoutFields } from "../components/RunTimeoutFields.tsx";
 import { DemoLauncher } from "../components/DemoLauncher.tsx";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -59,6 +59,9 @@ export function NewRun({ project }: { project?: string }) {
   const [autoContinueOnRateLimit, setAutoContinueOnRateLimit] = useState(false);
   const [minutes, setMinutes] = useState(120);
   const [calls, setCalls] = useState(40);
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [limitsOpen, setLimitsOpen] = useState(false);
+  const budgetValid = Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440 && Number.isInteger(calls) && calls >= 1 && calls <= 500;
   const [timeouts, setTimeouts] = useState<RunTimeouts>({ ...DEFAULT_RUN_TIMEOUTS });
   const [options, setOptions] = useState(() => !!draft.nonGoals);
   const [demo, setDemo] = useState(false);
@@ -300,12 +303,17 @@ export function NewRun({ project }: { project?: string }) {
             </Notice>
           )}
           <div id="run-options" className="prompt-options" hidden={!options}>
+            <details className="option-group" open>
+            <summary>How the team works<span className="hint">{DELIVERY_PROFILES.find((p) => p.id === delivery.profile)?.label ?? "Balanced"} · up to {delivery.maxParallel} parallel worker{delivery.maxParallel === 1 ? "" : "s"} · preview {livePreview ? "on" : "off"}</span></summary>
             <DeliveryFields value={delivery} onChange={setDelivery} disabled={busy || deliveryPath !== workdir} />
             {deliveryError && <Notice>{deliveryError}</Notice>}
             <label className="autonomy-option">
               <input type="checkbox" checked={livePreview} disabled={busy} onChange={(e) => setLivePreview(e.target.checked)} />
               <span>Keep a live preview running<span className="hint">Watch runnable changes as your team works, with automatic updates before and after checks. Detects Vite, Next.js, Astro and plain HTML; customize the start command in the run. Dependencies are installed in a separate worktree and the server runs with your user permissions.</span></span>
             </label>
+            </details>
+            <details className="option-group" open={notesOpen || !!draft.nonGoals.trim()} onToggle={(e) => setNotesOpen(e.currentTarget.open)}>
+            <summary>Project notes<span className="hint">{hasFolder ? "Non-goals, how to check this project and project memory" : "Non-goals"}</span></summary>
             <label>
               Non-goals
               <span className="hint">What the team should not do. The Director keeps every plan, including continuous improvements, inside these limits.</span>
@@ -335,6 +343,10 @@ export function NewRun({ project }: { project?: string }) {
               </label>
             )}
             {hasFolder && <MemoryEditor key={workdir} workdir={workdir} />}
+            </details>
+            {/* A required budget field the browser can't reach would block submit silently, so invalid values keep the group open. */}
+            <details className="option-group" open={limitsOpen || !budgetValid} onToggle={(e) => setLimitsOpen(e.currentTarget.open)}>
+            <summary>Limits<span className="hint">{minutes} active minutes · {calls} agent calls · usage safeguard and timeouts</span></summary>
             <RateLimitFields value={policy} onChange={setPolicy} scope="project" disabled={busy || policyPath !== workdir} />
             {policyError && <Notice>{policyError}</Notice>}
             <label className="autonomy-option">
@@ -350,6 +362,7 @@ export function NewRun({ project }: { project?: string }) {
             <details>
               <summary>Agent &amp; check timeouts</summary>
               <RunTimeoutFields value={timeouts} onChange={setTimeouts} disabled={busy} />
+            </details>
             </details>
             <p className="hint">
               A missing or empty folder becomes a Git repository. An existing repository starts from its current commit;
