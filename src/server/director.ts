@@ -267,6 +267,7 @@ ${stuck.map((t) => `- ${t.title} (${t.key}, ${t.agent}) [${t.status}]${t.error ?
 
 Plan everything this stage still needs and set stage to "${stage}". Your plan replaces the failed and blocked tasks.
 - Find the cause of each failure in its error. Then retry the work with a sharper description, split it into smaller tasks, give it to a better-suited member, or drop it if the goal doesn't need it. Explain your choices in summary.
+- Orchestra keeps the unchecked files of the tasks your plan replaces and shows them to the new tasks' assignees. When a new task should continue from a replaced task's work rather than start over, say so in its description.
 - New task ids must differ from every existing id (${takenKeys.join(", ")}). dependsOn may name finished tasks only.`;
 }
 
