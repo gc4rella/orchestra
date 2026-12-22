@@ -212,27 +212,49 @@ export async function describeInputs(cwd: string, commit: string, paths: string[
   return snapshots.join("\n");
 }
 
+const worktreeLocks = new Map<string, Promise<unknown>>();
+/**
+ * Git's worktree commands are not safe to run concurrently on one repository: `add` names its metadata after the
+ * path's basename (every candidate is called `integration`), and `add`, `remove`, `prune` and `branch -D` read or
+ * rewrite each other's `.git/worktrees/*` entries. Parallel tasks did fail with "failed to read
+ * .git/worktrees/integration1/commondir", so every such command for a repository runs one at a time.
+ */
+function withWorktreeLock<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+  let key: string;
+  try { key = realpathSync(repo); } catch { key = resolve(repo); }
+  const result = (worktreeLocks.get(key) ?? Promise.resolve()).then(fn);
+  const tail = result.then(() => {}, () => {});
+  worktreeLocks.set(key, tail);
+  void tail.then(() => { if (worktreeLocks.get(key) === tail) worktreeLocks.delete(key); });
+  return result;
+}
+
+async function unlockedRemoveWorktree(repo: string, path: string) {
+  if (existsSync(path)) await gitTry(repo, "worktree", "remove", "--force", path);
+  await gitTry(repo, "worktree", "prune");
+}
+
 /** Creates `branch` at `startPoint` checked out in a new worktree, replacing leftovers from an earlier attempt. */
-export async function addWorktree(repo: string, path: string, branch: string, startPoint: string) {
-  await removeWorktree(repo, path);
+export const addWorktree = (repo: string, path: string, branch: string, startPoint: string) => withWorktreeLock(repo, async () => {
+  await unlockedRemoveWorktree(repo, path);
   await gitTry(repo, "branch", "-D", branch);
   mkdirSync(join(path, ".."), { recursive: true });
   await git(repo, "worktree", "add", "-b", branch, path, startPoint);
-}
+});
 
 /** Checks out an existing branch in a new worktree, e.g. to continue a finished run's integration branch. */
-export async function openWorktree(repo: string, path: string, branch: string) {
-  await removeWorktree(repo, path);
+export const openWorktree = (repo: string, path: string, branch: string) => withWorktreeLock(repo, async () => {
+  await unlockedRemoveWorktree(repo, path);
   mkdirSync(join(path, ".."), { recursive: true });
   await git(repo, "worktree", "add", path, branch);
-}
+});
 
 /** Candidates and diagnostic probes never check out or advance the accepted run branch. */
-export async function openDetachedWorktree(repo: string, path: string, commit: string) {
-  await removeWorktree(repo, path);
+export const openDetachedWorktree = (repo: string, path: string, commit: string) => withWorktreeLock(repo, async () => {
+  await unlockedRemoveWorktree(repo, path);
   mkdirSync(join(path, ".."), { recursive: true });
   await git(repo, "worktree", "add", "--detach", path, commit);
-}
+});
 
 /** True when no tracked file differs from HEAD, staged or not. */
 export const trackedFilesClean = async (cwd: string) => !(await git(cwd, "status", "--porcelain", "--untracked-files=no"));
@@ -304,17 +326,16 @@ export async function preparePreviewWorktree(repo: string, path: string, commit:
     await git(path, "reset", "--hard", commit);
     await git(path, "clean", "-fd", "-e", "node_modules/");
   } else {
-    mkdirSync(join(path, ".."), { recursive: true });
-    await git(repo, "worktree", "add", "--detach", path, commit);
+    await withWorktreeLock(repo, async () => {
+      mkdirSync(join(path, ".."), { recursive: true });
+      await git(repo, "worktree", "add", "--detach", path, commit);
+    });
   }
 }
 
-export async function removeWorktree(repo: string, path: string) {
-  if (existsSync(path)) await gitTry(repo, "worktree", "remove", "--force", path);
-  await gitTry(repo, "worktree", "prune");
-}
+export const removeWorktree = (repo: string, path: string) => withWorktreeLock(repo, () => unlockedRemoveWorktree(repo, path));
 
-export const deleteBranch = (repo: string, branch: string) => gitTry(repo, "branch", "-D", branch);
+export const deleteBranch = (repo: string, branch: string) => withWorktreeLock(repo, () => gitTry(repo, "branch", "-D", branch));
 
 /**
  * Removes a run's worktrees (everything under `worktreeDir`) and the given branches. Returns the branches that
@@ -322,17 +343,17 @@ export const deleteBranch = (repo: string, branch: string) => gitTry(repo, "bran
  */
 export async function pruneRun(repo: string, worktreeDir: string, branches: string[]) {
   const remaining: string[] = [];
-  if (existsSync(repo)) {
+  if (existsSync(repo)) await withWorktreeLock(repo, async () => {
     // Candidates are nested so their basename remains `integration` for agent tooling.
     const listing = await git(repo, "worktree", "list", "--porcelain", "-z");
     const paths = listing.split("\0").filter((field) => field.startsWith("worktree ")).map((field) => field.slice(9));
     const runRoot = existsSync(worktreeDir) ? realpathSync(worktreeDir) : resolve(worktreeDir);
-    for (const path of paths) if (path.startsWith(`${runRoot}/`)) await removeWorktree(repo, path);
+    for (const path of paths) if (path.startsWith(`${runRoot}/`)) await unlockedRemoveWorktree(repo, path);
     for (const branch of branches) {
-      await deleteBranch(repo, branch);
+      await gitTry(repo, "branch", "-D", branch);
       if (await branchExists(repo, branch)) remaining.push(branch);
     }
-  }
+  });
   rmSync(worktreeDir, { recursive: true, force: true });
   return remaining;
 }

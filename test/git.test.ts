@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  abortMerge, addWorktree, commitAll, concludeMerge, currentBranch, diffFiles, diffText, headCommit, inspectWorkspace, listFolders, localBranchCommit, mergeBranch,
+  abortMerge, addWorktree, commitAll, deleteBranch, openDetachedWorktree, concludeMerge, currentBranch, diffFiles, diffText, headCommit, inspectWorkspace, listFolders, localBranchCommit, mergeBranch,
   openWorktree, parseDiff, prepareWorkspace, previewMerge, removeWorktree, snapshotPreview, taskMergeCommit, WorkspaceError,
 } from "../src/server/git.ts";
 
@@ -16,6 +16,26 @@ const sh = (cwd: string, ...cmd: string[]) => {
   if (r.exitCode !== 0) throw new Error(`${cmd.join(" ")}: ${r.stderr}`);
   return r.stdout.toString().trim();
 };
+
+test("concurrent worktree commands on one repository don't corrupt each other's metadata", async () => {
+  const repo = join(root, "concurrent-worktrees");
+  await prepareWorkspace(repo);
+  const base = await headCommit(repo);
+  // Candidates share the basename `integration`, so git allocates integration, integration1, ... for them.
+  const candidate = (i: number) => join(root, "concurrent-wt", ".candidate", `t${i}`, "integration");
+  // Each lane keeps recreating its candidate and task worktree while the other lanes add and remove theirs.
+  await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+    for (let round = 0; round < 4; round++) {
+      await openDetachedWorktree(repo, candidate(i), base);
+      await addWorktree(repo, join(root, "concurrent-wt", `t${i}`), `task-${i}`, base);
+      expect(await headCommit(candidate(i))).toBe(base);
+      await removeWorktree(repo, candidate(i));
+      await removeWorktree(repo, join(root, "concurrent-wt", `t${i}`));
+      await deleteBranch(repo, `task-${i}`);
+    }
+  }));
+  expect(sh(repo, "git", "worktree", "list", "--porcelain").split("\n").filter((line) => line.startsWith("worktree "))).toHaveLength(1);
+}, 30_000);
 
 test("live snapshots combine task files without changing source indexes, files or refs", async () => {
   const repo = join(root, "live-snapshot");

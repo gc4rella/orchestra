@@ -1080,8 +1080,12 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
             }
             task = setTask(task.id, { phase: "done", mergeCommit, status: "done", finishedAt: now() });
             logger(run.id, null)("system", `${agent.name} finished ${task.key}; checked work and handoff are available to the team.`);
-            await removeWorktree(run.workdir, cwd);
-            await deleteBranch(run.workdir, branch);
+            // The task is settled once it is done: the run may finish (and be deleted) while its worktree is removed.
+            const cleanup = removeWorktree(run.workdir, cwd)
+              .then(() => deleteBranch(run.workdir, branch))
+              .catch((e) => log("error", `Worktree cleanup failed: ${errorText(e)}`))
+              .finally(() => retired.delete(cleanup));
+            retired.add(cleanup);
             break;
           }
         }

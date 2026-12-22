@@ -52,6 +52,7 @@ Before you finish a change, `bun test` and `bun run typecheck` must both pass.
 - Task branches are `orchestra/<runId>-<taskKey>`. They are siblings of the integration branch, never nested under it, because git refs can't be both a file and a directory.
 - The task key `integration` is reserved: it would collide with the accepted integration worktree. `validatePlan` must reject it before task paths are created.
 - Orchestra never checks out, resets or merges into the user's branch.
+- Git's worktree commands (`worktree add/remove/prune`, `branch -D`) are not safe to run concurrently on one repository; candidates all share the basename `integration`. `git.ts` runs them one at a time per repository (`withWorktreeLock`). New worktree helpers must go through it.
 
 **Orchestra commits, agents don't**
 - Codex's `workspace-write` sandbox can't write the main repo's `.git` from inside a worktree.
