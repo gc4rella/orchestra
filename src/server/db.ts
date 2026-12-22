@@ -123,6 +123,9 @@ const MIGRATIONS = [
    CREATE INDEX audit_task ON audit_records(task_id, created_at);
    CREATE UNIQUE INDEX audit_invocation_phase ON audit_records(invocation_id, kind)
      WHERE kind IN ('invocation-started', 'invocation-finished');`,
+  // Tokens from calls whose CLI reported no cost (Codex), so a USD total can say it is partial.
+  `ALTER TABLE runs ADD COLUMN unpriced_tokens INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE tasks ADD COLUMN unpriced_tokens INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 function migrate(db: Database) {
@@ -148,13 +151,13 @@ type TeamRow = { id: string; name: string; director_id: string; created_at: numb
 type RunRow = {
   id: string; prompt: string; workdir: string; team_id: string | null; director_agent_id: string; status: RunStatus; plan_json: string | null;
   base_commit: string; branch: string; error: string | null; warning: string | null; autonomous: number;
-  cost_usd: number; tokens: number; recoveries: number; fix_rounds: number; report: string | null; created_at: number; control_json: string;
+  cost_usd: number; tokens: number; unpriced_tokens: number; recoveries: number; fix_rounds: number; report: string | null; created_at: number; control_json: string;
 };
 type TaskRow = {
   id: string; run_id: string; key: string; title: string; description: string; acceptance: string; agent_id: string;
   reviewer_id: string | null; depends_on: string; stage: PlanStage; status: TaskStatus; summary: string | null;
   error: string | null; feedback: string | null; session_json: string | null; iterations: number; cost_usd: number;
-  tokens: number; merge_commit: string | null; started_at: number | null; finished_at: number | null; checkpoint_json: string; audit_legacy: number;
+  tokens: number; unpriced_tokens: number; merge_commit: string | null; started_at: number | null; finished_at: number | null; checkpoint_json: string; audit_legacy: number;
 };
 type LogRow = { id: number; run_id: string; task_id: string | null; ts: number; kind: LogKind; text: string };
 
@@ -174,7 +177,7 @@ const toRun = (r: RunRow): Run => {
     history: (control.history ?? []).map((h) => ({ ...h, plan: h.plan && normalizePlan(h.plan) })),
     id: r.id, prompt: r.prompt, workdir: r.workdir, teamId: r.team_id, directorAgentId: r.director_agent_id, status: r.status,
     plan: r.plan_json ? normalizePlan(JSON.parse(r.plan_json) as Plan) : null, baseCommit: r.base_commit, branch: r.branch,
-    error: r.error, warning: r.warning, autonomous: r.autonomous === 1, costUsd: r.cost_usd, tokens: r.tokens,
+    error: r.error, warning: r.warning, autonomous: r.autonomous === 1, costUsd: r.cost_usd, tokens: r.tokens, unpricedTokens: r.unpriced_tokens,
     recoveries: r.recoveries, fixRounds: r.fix_rounds, report: r.report, createdAt: r.created_at,
   };
 };
@@ -184,7 +187,7 @@ const toTask = (r: TaskRow): Task => ({
   agentId: r.agent_id, reviewerId: r.reviewer_id, dependsOn: JSON.parse(r.depends_on) as string[], stage: r.stage,
   status: r.status, summary: r.summary, error: r.error, feedback: r.feedback,
   session: r.session_json ? (JSON.parse(r.session_json) as Session) : null, iterations: r.iterations,
-  costUsd: r.cost_usd, tokens: r.tokens, mergeCommit: r.merge_commit, startedAt: r.started_at, finishedAt: r.finished_at,
+  costUsd: r.cost_usd, tokens: r.tokens, unpricedTokens: r.unpriced_tokens, mergeCommit: r.merge_commit, startedAt: r.started_at, finishedAt: r.finished_at,
 });
 const toLog = (r: LogRow): LogEntry => ({ id: r.id, runId: r.run_id, taskId: r.task_id, ts: r.ts, kind: r.kind, text: r.text });
 const CHAT_SELECT = "SELECT id, run_id AS runId, text, reply, status, error, created_at AS createdAt FROM director_chat";
@@ -421,8 +424,9 @@ export function openDb(path = join(orchestraHome(), "orchestra.db")) {
     addUsage: (runId: string, taskId: string | null, usage: Usage) =>
       db.transaction(() => {
         const cost = usage.costUsd ?? 0;
-        db.query("UPDATE runs SET cost_usd = cost_usd + ?, tokens = tokens + ? WHERE id = ?").run(cost, usage.tokens, runId);
-        if (taskId) db.query("UPDATE tasks SET cost_usd = cost_usd + ?, tokens = tokens + ? WHERE id = ?").run(cost, usage.tokens, taskId);
+        const unpriced = usage.costUsd === null ? usage.tokens : 0;
+        db.query("UPDATE runs SET cost_usd = cost_usd + ?, tokens = tokens + ?, unpriced_tokens = unpriced_tokens + ? WHERE id = ?").run(cost, usage.tokens, unpriced, runId);
+        if (taskId) db.query("UPDATE tasks SET cost_usd = cost_usd + ?, tokens = tokens + ?, unpriced_tokens = unpriced_tokens + ? WHERE id = ?").run(cost, usage.tokens, unpriced, taskId);
       })(),
 
     listDirectorChat: (runId: string) => db.query<DirectorChatTurn, [string]>(`${CHAT_SELECT} WHERE run_id = ? ORDER BY id`).all(runId),

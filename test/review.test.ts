@@ -8,7 +8,7 @@ const task: Task = {
   previousAgentIds: [], attempt: 1,
   phase: "work", cycle: 1, startCommit: null, handoff: null, contract: { requirementIds: [], inputs: [], outputs: [], resources: [] }, contextVersions: {}, id: "t", runId: "r", key: "api", title: "API", description: "Implement endpoint", acceptance: "Returns JSON",
   agentId: "dev", reviewerId: "qa", dependsOn: [], stage: "build", status: "running", summary: null, error: null,
-  feedback: null, session: null, iterations: 1, costUsd: 0, tokens: 0, mergeCommit: null, startedAt: null, finishedAt: null };
+  feedback: null, session: null, iterations: 1, costUsd: 0, tokens: 0, unpricedTokens: 0, mergeCommit: null, startedAt: null, finishedAt: null };
 const options = { reviewer, task, author: "Dev", diff: "+endpoint", cwd: "/scratch", onLog: () => {} };
 const answer = (result: AgentResult) => invokeReview(async () => result, options);
 

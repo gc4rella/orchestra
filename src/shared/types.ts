@@ -296,6 +296,8 @@ export type Run = RunControl & {
   /** USD reported by the CLIs (Claude Code only); tokens from every runtime. */
   costUsd: number;
   tokens: number;
+  /** Tokens from calls with no reported cost (Codex), so costUsd covers only the rest. */
+  unpricedTokens: number;
   /** Automatic recovery re-plans and verification fix rounds used so far. */
   recoveries: number;
   fixRounds: number;
@@ -331,6 +333,8 @@ export type Task = TaskCheckpoint & {
   iterations: number;
   costUsd: number;
   tokens: number;
+  /** Tokens from calls with no reported cost (Codex), so costUsd covers only the rest. */
+  unpricedTokens: number;
   /** Merge commit on the run branch, for the task's diff. */
   mergeCommit: string | null;
   startedAt: number | null;

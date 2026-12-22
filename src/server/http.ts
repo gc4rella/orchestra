@@ -410,7 +410,7 @@ export function startServer(opts: {
           delivery: run.delivery, requirements: run.requirements, history: run.history,
           plan: run.plan, report: run.report, limits: run.limits, timeouts: run.timeouts,
           agentCalls: run.agentCalls, chatCalls: run.chatCalls, tokens: run.tokens,
-          costUsd: run.costUsd, activeElapsedMs: run.activeElapsedMs,
+          costUsd: run.costUsd, unpricedTokens: run.unpricedTokens, activeElapsedMs: run.activeElapsedMs,
           recoveries: run.recoveries, fixRounds: run.fixRounds,
         }, tasks, evidence: db.listEvidence(run.id), events: db.listAgentEvents(run.id), audit: db.listAudit(run.id) };
         const values = db.listSecrets(run.workdir, run.id).flatMap((secret) => {

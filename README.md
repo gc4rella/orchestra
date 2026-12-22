@@ -156,7 +156,7 @@ Exhausted recovery or fix limits also pause the run. Clicking **Continue remaini
 
 For an opt-in demonstration with real agents, run `bun run test:autonomy codex` or `bun run test:autonomy claude-code haiku`. It uses an isolated scratch project, a five-minute/12-call budget, and checks for a completed dependent-agent handoff, merged work and unchanged user checkout. Reaching a budget reports `PAUSED` with exit code 0, rather than claiming the handoff test passed; actual failures or a completed run with no dependent handoff still fail. This makes real model calls and may incur usage charges. The script prints and retains its scratch directory so you can inspect the branch, reports and paused checkpoints. It also prints an `ORCHESTRA_HOME=… PORT=4322 bun run dev` command to open that saved database in a separate UI. For a paused run, increase the total active minutes or call limit there and resume; the existing branch and checkpoints are reused. Automated tests use fake agents and never call a model.
 
-Each task shows its duration, attempts and usage; the run shows its total cost (reported by Claude Code) and tokens (both CLIs). Turn on **Notify me** in the top bar to get a browser notification when a run needs you while Orchestra is in the background.
+Each task shows its duration, attempts and usage; the run shows its total cost (reported by Claude Code) and tokens (both CLIs). When some calls reported no cost, the total reads "at least $…" and says how many tokens are unpriced. Turn on **Notify me** in the top bar to get a browser notification when a run needs you while Orchestra is in the background.
 
 State lives in `~/.orchestra` (override with `ORCHESTRA_HOME`): `orchestra.db` (SQLite) and `worktrees/`.
 
