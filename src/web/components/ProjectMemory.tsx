@@ -61,7 +61,7 @@ export function MemoryEditor({ workdir }: { workdir: string }) {
             setDraft(e.target.value);
             setState("idle");
           }}
-          placeholder={memory === null ? "Loading…" : "- Check with bun test && bun run typecheck\n- Never edit generated files in src/gen/"}
+          placeholder={memory === null ? "Loading…" : "e.g.\n- Check with bun test && bun run typecheck\n- Never edit generated files in src/gen/"}
         />
       </label>
       <p className="actions">
