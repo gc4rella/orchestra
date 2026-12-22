@@ -76,7 +76,7 @@ test("manual reassignment retains earlier authors, excludes them from acceptance
     requirements: [{ id: "independence", title: "Independent acceptance", description: "A person who did not author the result reviews it", kind: "review", required: true, check: "", inputs: [], artifacts: [] }],
     reportUsage: true,
     worker: async (inv, call) => {
-      if (call === 1) {
+      if (call <= 2) { // the first call and Orchestra's automatic second call
         await Bun.write(join(inv.cwd, "first-author.txt"), "Preserve this earlier contribution\n");
         return { ok: false, text: "", error: "Synthetic failure after writing files", usage: { tokens: 100, costUsd: 0.1 } };
       }
@@ -100,8 +100,8 @@ test("manual reassignment retains earlier authors, excludes them from acceptance
   expect(audit.some((record) => record.kind === "task-assignment" && record.previousAgentId === fixture.first.id && record.agentId === fixture.replacement.id)).toBe(true);
   expect(audit.filter((record) => record.kind === "task-attempt").map((record) => record.attempt)).toEqual([1, 2]);
   const stats = fixture.db.agentStats();
-  expect(stats[fixture.first.id]).toMatchObject({ failed: 1, tokens: 100, costUsd: 0.1 });
-  expect(stats[fixture.replacement.id]).toMatchObject({ done: 1, firstTry: 0, avgAttempts: 2, tokens: 20, costUsd: 0.02 });
+  expect(stats[fixture.first.id]).toMatchObject({ failed: 1, tokens: 200, costUsd: 0.2 });
+  expect(stats[fixture.replacement.id]).toMatchObject({ done: 1, firstTry: 0, avgAttempts: 3, tokens: 20, costUsd: 0.02 });
   expect(stats[fixture.director.id]!.tokens).toBeGreaterThan(0);
   const published = fixture.events.filter((event) => event.type === "audit").map((event) => event.record.id);
   expect(new Set(published)).toEqual(new Set(fixture.db.listAudit(run.id).map((record) => record.id)));

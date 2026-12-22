@@ -56,6 +56,8 @@ export const MAX_RATE_LIMIT_RETRIES = 5;
 export const MAX_INTEGRATION_PROBES = 2;
 /** Extra Director calls when an answer can't be used (a failed call, invalid JSON, a plan that breaks the rules). */
 export const MAX_PLAN_RETRIES = 1;
+/** Extra worker calls, per task run, when a call ends without a usable result (a crash, a timeout, an invalid handoff). */
+export const MAX_CALL_RETRIES = 1;
 const INTEGRATION_PROBE_TIMEOUT_MS = 30_000;
 
 type Options = {
@@ -986,6 +988,8 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
         log("system", `Sending the problems back to ${agent.name} (attempt ${task.iterations + 1} of ${MAX_ITERATIONS})`);
         task = setTask(task.id, { phase: "work", feedback: problem });
       };
+      let callRetries = 0;
+      let interrupted = false;
       while (task.phase !== "done") {
         // Completed worker calls may commit their result even when a pause was requested.
         if (task.phase !== "commit") proceed(run.id);
@@ -993,16 +997,33 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
         switch (task.phase) {
           case "work": {
             const current = mustRun(run.id);
-            const prompt = task.session && task.feedback ? (task.iterations ? fixPrompt(task.feedback) : retryPrompt(task.feedback)) + taskContractPrompt(current, task) : workerPrompt(current, task, agent, reviewer, deps, verify, task.feedback);
+            const prompt = task.session && task.feedback ? (task.iterations && !interrupted ? fixPrompt(task.feedback) : retryPrompt(task.feedback)) + taskContractPrompt(current, task) : workerPrompt(current, task, agent, reviewer, deps, verify, task.feedback);
             const res = await metered(run.id, task.id, undefined, "work")({ agent, mode: "worker", prompt, cwd, schema: handoffJsonSchema, resume: task.session ?? undefined, onLog: log, signal });
             if (res.session) task = setTask(task.id, { session: res.session });
             if (signal.aborted) throw new RunPaused();
-            if (!res.ok) {
-              if (task.session && !res.usage?.tokens) setTask(task.id, { session: null });
-              task = setTask(task.id, { feedback: res.error ?? "agent failed" });
-              throw new Error(res.error ?? "agent failed");
+            let handoff: ReturnType<typeof workerHandoff> | undefined;
+            let failure = res.ok ? null : res.error ?? "agent failed";
+            if (res.ok) {
+              try { handoff = workerHandoff(res, agent.skills.filter((skill) => task.contract.skillIds === undefined || task.contract.skillIds.includes(skill.id)).map((skill) => skill.id)); }
+              catch (e) { failure = errorText(e); }
             }
-            const handoff = workerHandoff(res, agent.skills.filter((skill) => task.contract.skillIds === undefined || task.contract.skillIds.includes(skill.id)).map((skill) => skill.id));
+            if (!handoff) {
+              failure ??= "agent failed";
+              // A resume that failed at once leaves nothing to continue; the next call starts a fresh conversation.
+              if (!res.ok && task.session && !res.usage?.tokens) task = setTask(task.id, { session: null });
+              // One crash, timeout or malformed answer shouldn't fail the task: its files stay in the worktree.
+              if (callRetries < MAX_CALL_RETRIES) {
+                callRetries++;
+                interrupted = true;
+                // Keep what this call was asked to address, such as the user's retry instructions.
+                task = setTask(task.id, { feedback: [task.feedback, `Your last turn on this task ended without a usable result:\n${clip(failure, 4000)}`].filter(Boolean).join("\n\n") });
+                log("system", `${agent.name}'s call ended without a usable result (${clip(failure, 300)}); asking again with its files kept (${callRetries} of ${MAX_CALL_RETRIES})`);
+                break;
+              }
+              task = setTask(task.id, { feedback: failure });
+              throw new Error(failure);
+            }
+            interrupted = false;
             task = setTask(task.id, { iterations: task.iterations + 1, summary: handoff.text || task.summary || "(no summary)", phase: "commit", feedback: null, handoff: { ...handoff, files: [], check: null, review: null } });
             break;
           }
