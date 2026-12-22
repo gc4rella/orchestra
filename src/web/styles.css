@@ -3260,6 +3260,52 @@ progress::-webkit-progress-value {
 .prompt-options textarea {
   padding: 12px;
 }
+.option-group {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.option-group:last-of-type {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.option-group > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  margin-bottom: 0;
+  list-style: none;
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.option-group > summary::-webkit-details-marker {
+  display: none;
+}
+.option-group > summary::before {
+  content: "▸";
+  display: inline-block;
+  width: 0.8em;
+  margin-right: -6px;
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+.option-group[open] > summary::before {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .option-group > summary::before { transition: none; }
+}
+.option-group > summary .hint {
+  font-weight: 400;
+}
+/* Flex gap would leave space under a closed group's hidden content. */
+.option-group:not([open]) {
+  gap: 0;
+}
 .suggestions {
   list-style: none;
   margin: 8px 0 0;
