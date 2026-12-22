@@ -7,7 +7,7 @@ import { DIRECTOR_ROLE } from "../src/shared/types.ts";
 import { openDb, type Db } from "../src/server/db.ts";
 import type { Review } from "../src/server/review.ts";
 import type { AgentInvocation, AgentResult, RunAgent } from "../src/server/runtimes.ts";
-import { createScheduler, MAX_FIX_ROUNDS, MAX_ITERATIONS, MAX_PLAN_RETRIES, MAX_RECOVERIES } from "../src/server/scheduler.ts";
+import { createScheduler, MAX_FIX_ROUNDS, MAX_CALL_RETRIES, MAX_ITERATIONS, MAX_PLAN_RETRIES, MAX_RECOVERIES } from "../src/server/scheduler.ts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "orchestra-sched-")));
 const schedulers: ReturnType<typeof createScheduler>[] = [];
@@ -575,6 +575,38 @@ describe("autonomy", () => {
     for (const f of ["a.txt", "b.txt", "c.txt"]) expect(show(workdir, `${run.branch}:${f}`)).not.toBeNull();
   });
 
+  test("a worker call that crashes or returns an invalid handoff is asked again in the same session, keeping its files", async () => {
+    const SID = "11111111-2222-4333-8444-555555555555";
+    plan = { summary: "two", stage: "build", verify: "", lessons: "", tasks: [task("a", dev.id), task("b", qa.id)] };
+    const calls: Record<string, AgentInvocation[]> = { a: [], b: [] };
+    workers = {
+      a: async (inv) => {
+        calls.a!.push(inv);
+        if (calls.a!.length === 1) {
+          await Bun.write(join(inv.cwd, "half.txt"), "started\n");
+          return { ok: false, text: "", error: "timed out after 45 minutes", session: { id: SID, costUsd: 0, tokens: 10 }, usage: { costUsd: 0, tokens: 10 } };
+        }
+        expect(await Bun.file(join(inv.cwd, "half.txt")).text()).toBe("started\n");
+        return write("a.txt", "a")(inv);
+      },
+      b: async (inv) => {
+        calls.b!.push(inv);
+        if (calls.b!.length === 1) return { ok: true, text: "", structured: { summary: "" } };
+        return write("b.txt", "b")(inv);
+      },
+    };
+    const { s, workdir } = setup();
+    const run = await startAutonomous(s, workdir);
+    const done = await waitForRun(run.id, ["completed", "failed", "paused"]);
+    expect(done.status).toBe("completed");
+    expect(done.recoveries).toBe(0);
+    expect(calls.a!.map((inv) => inv.resume?.id)).toEqual([undefined, SID]);
+    expect(calls.a![1]!.prompt).toContain("ended without a usable result:\ntimed out after 45 minutes");
+    expect(calls.b).toHaveLength(2);
+    expect(calls.b![1]!.prompt).toContain("Worker returned an invalid structured handoff");
+    for (const f of ["half.txt", "a.txt", "b.txt"]) expect(show(workdir, `${run.branch}:${f}`)).not.toBeNull();
+  });
+
   test(`recovery stops after ${MAX_RECOVERIES} re-plans and the run pauses`, async () => {
     const failing = (next: string) => async () => {
       plan = { summary: `try ${next}`, stage: "build", verify: "", lessons: "", tasks: [task(next, dev.id)] };
@@ -625,7 +657,7 @@ describe("steering", () => {
     let attempt = 0;
     workers = {
       a: async (inv) => {
-        if (++attempt === 1) {
+        if (++attempt <= 1 + MAX_CALL_RETRIES) {
           await Bun.write(join(inv.cwd, "earlier.txt"), "keep this work\n");
           return { ok: false, text: "", error: "interrupted before session was reported" };
         }
@@ -665,7 +697,7 @@ describe("steering", () => {
       a: async (inv) => {
         calls.push(inv);
         // The conversation got going before it failed, so it can be resumed.
-        if (calls.length < 3) return { ok: false, text: "", error: `boom ${calls.length}`, session: { id: SID, costUsd: 0, tokens: 10 }, usage: { costUsd: 0, tokens: 10 } };
+        if (calls.length < 5) return { ok: false, text: "", error: `boom ${calls.length}`, session: { id: SID, costUsd: 0, tokens: 10 }, usage: { costUsd: 0, tokens: 10 } };
         return write("a.txt", "a")(inv);
       },
     };
@@ -673,19 +705,26 @@ describe("steering", () => {
     const run = await start();
     s.approve(run.id);
     await waitForRun(run.id, ["failed"]);
+    // Orchestra asked once more on its own, in the same conversation.
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.resume?.id).toBe(SID);
+    expect(calls[1]!.prompt).toContain("ended without a usable result:\nboom 1");
 
     s.retry(byKey(run.id).a!.id, { instructions: "use a.txt" });
     await waitForRun(run.id, ["failed"]);
-    expect(calls[1]!.resume?.id).toBe(SID);
-    expect(calls[1]!.prompt).toContain("The previous attempt failed:\nboom 1");
-    expect(calls[1]!.prompt).toContain("Instructions from the user:\nuse a.txt");
+    expect(calls[2]!.resume?.id).toBe(SID);
+    expect(calls[2]!.prompt).toContain("The previous attempt failed:\nboom 2");
+    expect(calls[2]!.prompt).toContain("Instructions from the user:\nuse a.txt");
+    // The automatic second call keeps the user's instructions.
+    expect(calls[3]!.prompt).toContain("Instructions from the user:\nuse a.txt");
+    expect(calls[3]!.prompt).toContain("ended without a usable result:\nboom 3");
 
     expect(() => s.retry(byKey(run.id).a!.id, { agentId: boss.id })).toThrow("other than the Director");
     s.retry(byKey(run.id).a!.id, { agentId: qa.id });
     expect((await waitForRun(run.id, ["completed", "failed"])).status).toBe("completed");
-    expect(calls[2]!.agent.id).toBe(qa.id);
-    expect(calls[2]!.resume).toBeUndefined();
-    expect(calls[2]!.prompt).toContain("## Problems to fix from an earlier attempt\nThe previous attempt failed:\nboom 2");
+    expect(calls[4]!.agent.id).toBe(qa.id);
+    expect(calls[4]!.resume).toBeUndefined();
+    expect(calls[4]!.prompt).toContain("## Problems to fix from an earlier attempt\nThe previous attempt failed:\nboom 4");
   });
 
   test("a conversation that can't be resumed is dropped, so the next retry starts fresh", async () => {
@@ -703,9 +742,9 @@ describe("steering", () => {
     const { s, start } = setup();
     const run = await start();
     s.approve(run.id);
+    // The automatic second call tries the conversation and finds it gone.
     await waitForRun(run.id, ["failed"]);
-    s.retry(byKey(run.id).a!.id);
-    await waitForRun(run.id, ["failed"]);
+    expect(calls).toHaveLength(1 + MAX_CALL_RETRIES);
     expect(calls[1]!.resume?.id).toBe(SID);
     expect(byKey(run.id).a!.session).toBeNull();
     s.retry(byKey(run.id).a!.id);
@@ -1067,7 +1106,7 @@ test("continue without instructions makes one recovery attempt and pauses again 
   const after = await waitForRun(run.id, ["paused"]);
   expect(after.pauseReason).toBe("Recovery limit reached");
   expect(after.recoveries).toBe(MAX_RECOVERIES);
-  expect(after.agentCalls).toBe(before.agentCalls + 2);
+  expect(after.agentCalls).toBe(before.agentCalls + 2 + MAX_CALL_RETRIES);
   expect(after.activeElapsedMs).toBeGreaterThanOrEqual(before.activeElapsedMs);
   expect(after.limits).toEqual(before.limits);
   expect(directorPrompts.at(-1)).toContain("The user chose to continue the remaining work");
