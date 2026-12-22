@@ -234,6 +234,9 @@ export async function openDetachedWorktree(repo: string, path: string, commit: s
   await git(repo, "worktree", "add", "--detach", path, commit);
 }
 
+/** True when no tracked file differs from HEAD, staged or not. */
+export const trackedFilesClean = async (cwd: string) => !(await git(cwd, "status", "--porcelain", "--untracked-files=no"));
+
 export async function assertWorktreeRevision(cwd: string, commit: string) {
   if (await headCommit(cwd) !== commit || (await git(cwd, "status", "--porcelain", "--untracked-files=no"))) {
     throw new Error("Verification changed committed files or HEAD; the checked revision cannot be published");
