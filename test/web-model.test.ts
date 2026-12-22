@@ -149,6 +149,8 @@ describe("run details", () => {
     expect(formatUsage({ costUsd: 0, tokens: 0 })).toBeNull();
     expect(formatUsage({ costUsd: 1.234, tokens: 450_000 })).toBe("$1.23 · 450K tokens");
     expect(formatUsage({ costUsd: 0, tokens: 1200 })).toBe("1.2K tokens");
+    expect(formatUsage({ costUsd: 1.234, tokens: 450_000, unpricedTokens: 120_000 })).toBe("at least $1.23 · 450K tokens (120K unpriced)");
+    expect(formatUsage({ costUsd: 0, tokens: 1200, unpricedTokens: 1200 })).toBe("1.2K tokens");
   });
   test("planLabel names what the plan is for", () => {
     const plan = (stage: "definition" | "build" | "fix") => ({ summary: "", stage, verify: "", lessons: "", tasks: [] });

@@ -171,11 +171,19 @@ export function formatDuration(ms: number) {
 
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 
-/** "$1.23 · 450K tokens"; cost is left out when no CLI reported one (Codex reports tokens only). Null before any usage. */
-export function formatUsage(u: { costUsd: number; tokens: number }) {
+/**
+ * "$1.23 · 450K tokens"; cost is left out when no CLI reported one (Codex reports tokens only).
+ * When some tokens came from calls without a reported cost, the dollar figure is only a floor.
+ * Null before any usage.
+ */
+export function formatUsage(u: { costUsd: number; tokens: number; unpricedTokens?: number }) {
   if (!u.tokens && !u.costUsd) return null;
   const tokens = `${compact.format(u.tokens)} tokens`;
-  return u.costUsd ? `$${u.costUsd.toFixed(2)} · ${tokens}` : tokens;
+  if (!u.costUsd) return tokens;
+  const unpriced = u.unpricedTokens ?? 0;
+  return unpriced > 0
+    ? `at least $${u.costUsd.toFixed(2)} · ${tokens} (${compact.format(unpriced)} unpriced)`
+    : `$${u.costUsd.toFixed(2)} · ${tokens}`;
 }
 
 /** What the plan awaiting approval is for, from the tasks the run already has. */
