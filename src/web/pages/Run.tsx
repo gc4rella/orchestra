@@ -68,7 +68,7 @@ export function RunPage({ id }: { id: string }) {
   const lock = useRef(false);
   const [mobileView, setMobileView] = useState("tasks");
   const [tab, setTab] = useState<"work" | "preview" | "changes" | "delivery">("work");
-  /** null follows the run: finished runs list their completed tasks, active runs keep them folded away. */
+  /** null follows the run: completed and cancelled runs list their finished tasks, others keep them folded away. */
   const [showFinishedChoice, setShowFinished] = useState<boolean | null>(null);
   const [review, setReview] = useState<ReviewDraft>(emptyReview);
   const requestVersion = useRef(0);
@@ -263,7 +263,9 @@ export function RunPage({ id }: { id: string }) {
   const done = progressTasks.filter((t) => t.status === "done").length;
   const unfinished = tasks.filter((t) => !["done", "superseded", "cancelled"].includes(t.status));
   const finished = tasks.filter((t) => ["done", "superseded", "cancelled"].includes(t.status));
-  const showFinished = showFinishedChoice ?? !active;
+  // Failed runs can still be retried, so only completed and cancelled runs read as over.
+  const over = run.status === "completed" || run.status === "cancelled";
+  const showFinished = showFinishedChoice ?? over;
   const visibleTasks = [...unfinished, ...(showFinished ? finished : [])];
   const team = [...agents.values()].filter((a) => !isDirector(a));
   const stuck = tasks.some((t) => t.status === "failed" || t.status === "blocked");
@@ -342,7 +344,7 @@ export function RunPage({ id }: { id: string }) {
           </div>
           {run.limits && (
             <span className="run-budget" aria-label="Run budget">
-              {active
+              {!over
                 ? <>{run.agentCalls}/{run.limits.maxAgentCalls} calls · {formatDuration(Math.max(0, run.limits.maxDurationMs - activeRunTime(run, clock)))} left</>
                 : <>{run.agentCalls} agent call{run.agentCalls === 1 ? "" : "s"} · {formatDuration(activeRunTime(run, clock))} active</>}
             </span>
@@ -553,7 +555,7 @@ export function RunPage({ id }: { id: string }) {
         <div className="board">
           <div className="section-head">
             <h2>{active ? "Current work" : "Tasks"}</h2>
-            {(active || unfinished.length > 0) && <span className="hint">{unfinished.length} unfinished</span>}
+            {(!over || unfinished.length > 0) && <span className="hint">{unfinished.length} unfinished</span>}
           </div>
           <button
             className={`director-stream ${stream === null ? "selected" : ""}`}
