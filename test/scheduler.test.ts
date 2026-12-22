@@ -7,7 +7,7 @@ import { DIRECTOR_ROLE } from "../src/shared/types.ts";
 import { openDb, type Db } from "../src/server/db.ts";
 import type { Review } from "../src/server/review.ts";
 import type { AgentInvocation, AgentResult, RunAgent } from "../src/server/runtimes.ts";
-import { createScheduler, MAX_FIX_ROUNDS, MAX_ITERATIONS, MAX_RECOVERIES } from "../src/server/scheduler.ts";
+import { createScheduler, MAX_FIX_ROUNDS, MAX_ITERATIONS, MAX_PLAN_RETRIES, MAX_RECOVERIES } from "../src/server/scheduler.ts";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "orchestra-sched-")));
 const schedulers: ReturnType<typeof createScheduler>[] = [];
@@ -991,6 +991,34 @@ test("a malformed late Director result retains a requested pause and can be resu
   s.resume(run.id);
   await waitForRun(run.id, ["awaiting_approval"]);
   s.cancel(run.id);
+});
+
+test(`an unusable Director answer is retried ${MAX_PLAN_RETRIES} time with the reason, then fails the run`, async () => {
+  const prompts: string[] = [];
+  let bad = 1;
+  const { s, workdir } = setup(async (inv) => {
+    if (inv.mode === "readonly" && !inv.prompt.includes("reviewing a teammate's work")) {
+      prompts.push(inv.prompt);
+      if (bad-- > 0) return { ok: true, text: "", structured: { ...plan, tasks: [task("a", boss.id)] } };
+    }
+    return fakeRunAgent(inv);
+  });
+  const run = await s.startRun({ teamId: team(), prompt: "Build it", workdir });
+  await waitForRun(run.id, ["awaiting_approval"]);
+  expect(prompts).toHaveLength(2);
+  expect(prompts[0]).not.toContain("## Your previous answer was rejected");
+  expect(prompts[1]).toContain("## Your previous answer was rejected");
+  expect(prompts[1]).toContain(`unknown agent "${boss.id}"`);
+  expect(db.getRun(run.id)!.agentCalls).toBe(2);
+  s.cancel(run.id);
+
+  prompts.length = 0;
+  bad = 5;
+  const again = setup(async (inv) => { prompts.push(inv.prompt); return { ok: true, text: "not JSON" }; });
+  const failing = await again.s.startRun({ teamId: team(), prompt: "Build it", workdir: again.workdir });
+  const failed = await waitForRun(failing.id, ["failed"]);
+  expect(prompts).toHaveLength(MAX_PLAN_RETRIES + 1);
+  expect(failed.error).toContain("did not return JSON");
 });
 
 test("user guidance authorizes one additional fix batch without resetting loop counters", async () => {

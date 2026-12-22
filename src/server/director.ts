@@ -316,6 +316,8 @@ export type PlanContext = {
   check?: CheckReport;
   finalRound?: boolean;
   revision?: Revision;
+  /** Why Orchestra could not use the Director's previous answer to this same request. */
+  rejected?: string;
 };
 
 function purposeSection(ctx: PlanContext, recent: TaskBrief[]) {
@@ -392,7 +394,7 @@ ${
   revision
     ? `\n## Feedback from the user\n${revision.previous ? `On your previous plan:\n${JSON.stringify(revision.previous, null, 2)}\n\n` : ""}${revision.feedback}\n\nProduce a plan that addresses the feedback.\n`
     : ""
-}
+}${ctx.rejected ? `\n## Your previous answer was rejected\nOrchestra could not use your previous answer to this request:\n${clip(ctx.rejected, 4000)}\n\nAnswer again with a complete plan that fixes this.\n` : ""}
 Respond only with the plan as JSON matching the required schema.`;
 }
 

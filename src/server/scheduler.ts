@@ -53,6 +53,8 @@ export const MAX_FIX_ROUNDS = 2;
 export const MAX_RATE_LIMIT_RETRIES = 5;
 /** At most a baseline replay and an isolated-task replay after an integration failure. */
 export const MAX_INTEGRATION_PROBES = 2;
+/** Extra Director calls when an answer can't be used (a failed call, invalid JSON, a plan that breaks the rules). */
+export const MAX_PLAN_RETRIES = 1;
 const INTEGRATION_PROBE_TIMEOUT_MS = 30_000;
 
 type Options = {
@@ -647,11 +649,22 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
 
       const what = { initial: "the plan", build: "the build plan", recover: "a recovery plan", fix: "the verification", improve: "the next improvement" }[purpose];
       log("system", revision ? `Director is revising ${what}…` : purpose === "fix" ? "Director is verifying the build…" : `Director is drafting ${what}…`);
-      proceed(runId);
-      const next = await invokeDirector(metered(runId, null, undefined, `director-${purpose}`), {
-        director, roster, goal: run.prompt, cwd, rules, onLog: log, signal,
-        context: { purpose, stage, tasks: tasks.filter((t) => t.status !== "superseded").map(brief), history: run.history, verify, checkCommand: run.checkCommand, check, finalRound, revision, delivery: run.delivery, requirements: run.requirements, acceptance: JSON.stringify(run.requirements.map((r) => ({ id: r.id, status: requirementStatus(r, db.listEvidence(runId), mustRun(runId).acceptedCommit) }))) },
-      });
+      let next: Plan | undefined;
+      let rejected: string | undefined;
+      for (let attempt = 0; !next; attempt++) {
+        proceed(runId);
+        try {
+          next = await invokeDirector(metered(runId, null, undefined, `director-${purpose}`), {
+            director, roster, goal: run.prompt, cwd, rules, onLog: log, signal,
+            context: { purpose, stage, tasks: tasks.filter((t) => t.status !== "superseded").map(brief), history: run.history, verify, checkCommand: run.checkCommand, check, finalRound, revision, rejected, delivery: run.delivery, requirements: run.requirements, acceptance: JSON.stringify(run.requirements.map((r) => ({ id: r.id, status: requirementStatus(r, db.listEvidence(runId), mustRun(runId).acceptedCommit) }))) },
+          });
+        } catch (e) {
+          // One unusable answer shouldn't fail the whole run; a pause or cancel requested meanwhile still wins.
+          if (signal.aborted || !(e instanceof PlanError) || attempt >= MAX_PLAN_RETRIES || mustRun(runId).status !== "planning") throw e;
+          rejected = errorText(e);
+          log("error", `${rejected}\nAsking the Director again (${attempt + 2} of ${MAX_PLAN_RETRIES + 1}).`);
+        }
+      }
       if (signal.aborted) return;
       if (finalRound && next.tasks.length) {
         const open = next.tasks.map((t) => `- ${t.title}: ${t.description}`).join("\n");
