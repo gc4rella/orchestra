@@ -68,7 +68,8 @@ export function RunPage({ id }: { id: string }) {
   const lock = useRef(false);
   const [mobileView, setMobileView] = useState("tasks");
   const [tab, setTab] = useState<"work" | "preview" | "changes" | "delivery">("work");
-  const [showFinished, setShowFinished] = useState(false);
+  /** null follows the run: completed and cancelled runs list their finished tasks, others keep them folded away. */
+  const [showFinishedChoice, setShowFinished] = useState<boolean | null>(null);
   const [review, setReview] = useState<ReviewDraft>(emptyReview);
   const requestVersion = useRef(0);
   const directing =
@@ -262,6 +263,9 @@ export function RunPage({ id }: { id: string }) {
   const done = progressTasks.filter((t) => t.status === "done").length;
   const unfinished = tasks.filter((t) => !["done", "superseded", "cancelled"].includes(t.status));
   const finished = tasks.filter((t) => ["done", "superseded", "cancelled"].includes(t.status));
+  // Failed runs can still be retried, so only completed and cancelled runs read as over.
+  const over = run.status === "completed" || run.status === "cancelled";
+  const showFinished = showFinishedChoice ?? over;
   const visibleTasks = [...unfinished, ...(showFinished ? finished : [])];
   const team = [...agents.values()].filter((a) => !isDirector(a));
   const stuck = tasks.some((t) => t.status === "failed" || t.status === "blocked");
@@ -340,8 +344,9 @@ export function RunPage({ id }: { id: string }) {
           </div>
           {run.limits && (
             <span className="run-budget" aria-label="Run budget">
-              {run.agentCalls}/{run.limits.maxAgentCalls} calls ·{" "}
-              {formatDuration(Math.max(0, run.limits.maxDurationMs - activeRunTime(run, clock)))} left
+              {!over
+                ? <>{run.agentCalls}/{run.limits.maxAgentCalls} calls · {formatDuration(Math.max(0, run.limits.maxDurationMs - activeRunTime(run, clock)))} left</>
+                : <>{run.agentCalls} agent call{run.agentCalls === 1 ? "" : "s"} · {formatDuration(activeRunTime(run, clock))} active</>}
             </span>
           )}
           <div className="head-actions">
@@ -376,7 +381,7 @@ export function RunPage({ id }: { id: string }) {
           Work {unfinished.length > 0 && <span className="workspace-count">{unfinished.length}</span>}
         </button>
         <button aria-pressed={tab === "preview"} aria-controls="workspace-preview" onClick={() => setTab("preview")}>
-          Preview <span className={`workspace-preview-status preview-${preview?.status ?? "stopped"}`}><i aria-hidden="true" /><span>{preview ? previewLabel[preview.status] : ""}</span></span>
+          Preview {preview && preview.status !== "stopped" && <span className={`workspace-preview-status preview-${preview.status}`}><i aria-hidden="true" /><span>{previewLabel[preview.status]}</span></span>}
         </button>
         <button aria-pressed={tab === "changes"} aria-controls="workspace-changes" onClick={() => setTab("changes")}>
           Changes {review.comments.length > 0 && <span className="tab-count" aria-label={`${review.comments.length} unsent comments`}>{review.comments.length}</span>}
@@ -454,33 +459,6 @@ export function RunPage({ id }: { id: string }) {
         {tab === "changes" && <DiffView run={run} tasks={tasks} canComment={canComment} busy={!!busy} draft={review} onDraft={setReview} onSend={sendReview} />}
       </div>
       <div id="workspace-work" className="workspace-section" hidden={tab !== "work"}>
-      {run.status === "awaiting_approval" && run.plan && (
-        <PlanReview
-          run={run}
-          finished={tasks}
-          team={team}
-          busy={busy}
-          agentName={agentName}
-          onApprove={() => act(`/api/runs/${id}/approve`)}
-          onRevise={(feedback) => act(`/api/runs/${id}/revise`, { feedback })}
-          onSave={(plan: Plan) => act(`/api/runs/${id}/plan`, plan, "PUT")}
-        >
-          {/* Before any task exists the board below is hidden, so the planning log lives here. */}
-          {tasks.length === 0 && (
-            <details className="director-notes">
-              <summary>How the Director planned this</summary>
-              <LogPanel
-                visible
-                title="Director"
-                logs={logs.filter((l) => l.taskId === null)}
-                loading={logsLoading}
-                error={logError}
-                retry={loadLogs}
-              />
-            </details>
-          )}
-        </PlanReview>
-      )}
         <div className="work-progress">
       {!canResume && run.status !== "cancelled" && <ol className="run-phases" aria-label="Run progress">
         {phases.map((step, index) => <li key={step} aria-current={step === phase ? "step" : undefined} className={index < phases.indexOf(phase) ? "phase-complete" : ""}><span aria-hidden="true">{index < phases.indexOf(phase) ? "✓" : index + 1}</span>{phaseLabel[step]}</li>)}
@@ -515,6 +493,33 @@ export function RunPage({ id }: { id: string }) {
         </div>
       )}
         </div>
+      {run.status === "awaiting_approval" && run.plan && (
+        <PlanReview
+          run={run}
+          finished={tasks}
+          team={team}
+          busy={busy}
+          agentName={agentName}
+          onApprove={() => act(`/api/runs/${id}/approve`)}
+          onRevise={(feedback) => act(`/api/runs/${id}/revise`, { feedback })}
+          onSave={(plan: Plan) => act(`/api/runs/${id}/plan`, plan, "PUT")}
+        >
+          {/* Before any task exists the board below is hidden, so the planning log lives here. */}
+          {tasks.length === 0 && (
+            <details className="director-notes">
+              <summary>How the Director planned this</summary>
+              <LogPanel
+                visible
+                title="Director"
+                logs={logs.filter((l) => l.taskId === null)}
+                loading={logsLoading}
+                error={logError}
+                retry={loadLogs}
+              />
+            </details>
+          )}
+        </PlanReview>
+      )}
         <div className="work-tools">
       {["planning", "running", "awaiting_approval"].includes(run.status) && (
         <GuidanceNote busy={!!busy} onSend={(text) => act(`/api/runs/${id}/guidance`, { text })} />
@@ -550,7 +555,7 @@ export function RunPage({ id }: { id: string }) {
         <div className="board">
           <div className="section-head">
             <h2>{active ? "Current work" : "Tasks"}</h2>
-            <span className="hint">{unfinished.length} unfinished</span>
+            {(!over || unfinished.length > 0) && <span className="hint">{unfinished.length} unfinished</span>}
           </div>
           <button
             className={`director-stream ${stream === null ? "selected" : ""}`}
@@ -563,7 +568,7 @@ export function RunPage({ id }: { id: string }) {
               <small>
                 {run.status === "planning"
                   ? action.title
-                  : "Planning output"}
+                  : "Plans, checks and reports"}
               </small>
             </span>
             <span aria-hidden="true">↗</span>
