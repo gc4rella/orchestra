@@ -607,6 +607,57 @@ describe("autonomy", () => {
     for (const f of ["half.txt", "a.txt", "b.txt"]) expect(show(workdir, `${run.branch}:${f}`)).not.toBeNull();
   });
 
+  test("a replaced task's unchecked files stay on its branch and reach the task that replaces it", async () => {
+    const recovery: Plan = { summary: "finish b", stage: "build", verify: "", lessons: "", tasks: [task("b2", dev.id)] };
+    let b2Prompt = "";
+    workers = {
+      a: write("a.txt", "a"),
+      b: async (inv) => {
+        plan = recovery;
+        await Bun.write(join(inv.cwd, "half.txt"), "half done\n");
+        return { ok: false, text: "", error: "boom" };
+      },
+      b2: async (inv) => {
+        b2Prompt = inv.prompt;
+        const branch = inv.prompt.match(/branch (orchestra\/\S+-b),/)![1]!;
+        const kept = Bun.spawnSync(["git", "show", `${branch}:half.txt`], { cwd: inv.cwd });
+        return write("half.txt", `${kept.stdout.toString().trim()} and finished\n`)(inv);
+      },
+    };
+    const { s, workdir } = setup();
+    const run = await startAutonomous(s, workdir);
+    const done = await waitForRun(run.id, ["completed", "failed", "paused"]);
+    expect(done.status).toBe("completed");
+    expect(b2Prompt).toContain("## Unchecked work from replaced tasks");
+    expect(b2Prompt).toContain(`Task b (b), branch ${run.branch}-b, failed with: boom`);
+    expect(b2Prompt).toContain("Files: half.txt");
+    expect(show(workdir, `${run.branch}:half.txt`)).toBe("half done and finished\n");
+    expect(directorPrompts.some((p) => p.includes("Orchestra keeps the unchecked files"))).toBe(true);
+    // b's author wrote part of b2's diff, so it can't review b2 or its integration independently.
+    expect(byKey(run.id).b2!.previousAgentIds).toEqual([qa.id]);
+    await s.waitForCleanup();
+    // Kept branches go once the run completes.
+    expect(Bun.spawnSync(["git", "rev-parse", "--verify", `${run.branch}-b`], { cwd: workdir }).exitCode).not.toBe(0);
+  });
+
+  test("kept work is not offered to a task whose reviewer wrote it", async () => {
+    workers = {
+      a: write("a.txt", "a"),
+      b: async (inv) => {
+        plan = { summary: "finish b", stage: "build", verify: "", lessons: "", tasks: [task("b2", dev.id, [], qa.id)] };
+        await Bun.write(join(inv.cwd, "half.txt"), "half done\n");
+        return { ok: false, text: "", error: "boom" };
+      },
+      b2: write("b.txt", "b"),
+    };
+    const { s, workdir } = setup();
+    const run = await startAutonomous(s, workdir);
+    expect((await waitForRun(run.id, ["completed", "failed", "paused"])).status).toBe("completed");
+    const b2 = invocations.find((inv) => basename(inv.cwd) === "b2" && inv.mode === "worker")!;
+    expect(b2.prompt).not.toContain("## Unchecked work from replaced tasks");
+    expect(byKey(run.id).b2!.previousAgentIds).toEqual([]);
+  });
+
   test(`recovery stops after ${MAX_RECOVERIES} re-plans and the run pauses`, async () => {
     const failing = (next: string) => async () => {
       plan = { summary: `try ${next}`, stage: "build", verify: "", lessons: "", tasks: [task(next, dev.id)] };

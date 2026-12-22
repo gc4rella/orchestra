@@ -13,7 +13,7 @@ import type { SecretInput } from "./secrets.ts";
 import {
   abortMerge, addWorktree, assertWorktreeRevision, commitAll, concludeMerge, deleteBranch, diffText, headCommit, mergeBase, mergeBranch, openDetachedWorktree, openWorktree,
   prepareWorkspace, pruneRun, publishCandidate, removeWorktree, diffFiles, taskMergeCommit, fingerprintInputs, describeInputs,
-  currentBranch, localBranchCommit, previewMerge,
+  currentBranch, localBranchCommit, previewMerge, branchExists,
 } from "./git.ts";
 import { invokeRequirementReviews, invokeReview } from "./review.ts";
 import { preferredTransport, readQuota, type InvocationControl, type RunAgent } from "./runtimes.ts";
@@ -878,23 +878,53 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
 
   function complete(runId: string, report: string) {
     const run = setRun(runId, { status: "completed", report, error: null });
-    cleanups.set(runId, Promise.all([removeWorktree(run.workdir, integrationPath(runId)), removeWorktree(run.workdir, join(worktreeRoot, runId, ".acceptance", "integration")), rm(join(worktreeRoot, runId, ".dependencies"), { recursive: true, force: true })])
+    const kept = db.listTasks(runId).filter((t) => t.status === "superseded").map((t) => deleteBranch(run.workdir, taskBranch(run, t)));
+    cleanups.set(runId, Promise.all([removeWorktree(run.workdir, integrationPath(runId)), removeWorktree(run.workdir, join(worktreeRoot, runId, ".acceptance", "integration")), rm(join(worktreeRoot, runId, ".dependencies"), { recursive: true, force: true }), ...kept])
       .catch((e) => logger(runId, null)("error", `Worktree cleanup failed: ${errorText(e)}`))
       .finally(() => cleanups.delete(runId)));
     return run;
   }
 
-  /** Retires work a recovery plan replaces, with the worktrees its failed attempts left behind. */
+  /**
+   * Retires work a recovery plan replaces. A failed attempt's files are committed to its task branch, which stays
+   * until the run completes or is deleted, so the replacing tasks can reuse them (see `keptWork`); its worktree goes.
+   */
   function supersede(run: Run, tasks: Task[]) {
     for (const t of tasks) {
       if (!["failed", "blocked", "pending"].includes(t.status)) continue;
       setTask(t.id, { status: "superseded", feedback: null });
-      const cleanup = removeWorktree(run.workdir, taskPath(t))
-        .then(() => deleteBranch(run.workdir, taskBranch(run, t)))
+      const path = taskPath(t);
+      const branch = taskBranch(run, t);
+      const cleanup = (async () => {
+        let files: string[] = [];
+        if (existsSync(path)) {
+          await commitAll(path, `${t.key}: unchecked work kept after re-planning`);
+          files = (await diffFiles(path, t.startCommit ?? run.baseCommit, "HEAD")).map((f) => f.path);
+          const saved = db.getTask(t.id)!;
+          if (files.length) setTask(t.id, { handoff: { ...saved.handoff ?? { text: saved.summary ?? "", check: null, review: null }, files } });
+          await removeWorktree(run.workdir, path);
+        }
+        if (!files.length) await deleteBranch(run.workdir, branch);
+        else logger(run.id, t.id)("system", `Kept ${files.length} changed file(s) from ${t.key} on ${branch} for the tasks that replace it.`);
+      })()
         .catch((e) => logger(run.id, null)("error", `Worktree cleanup failed: ${errorText(e)}`))
         .finally(() => retired.delete(cleanup));
       retired.add(cleanup);
     }
+  }
+
+  /** Unchecked files that superseded tasks left on their branches, for a replacement task's first prompt. */
+  async function keptWork(run: Run) {
+    if (!db.listTasks(run.id).some((t) => t.status === "superseded")) return [];
+    // Superseding commits and records the kept files in the background.
+    await Promise.all(retired);
+    const superseded = db.listTasks(run.id).filter((t) => t.status === "superseded" && t.handoff?.files.length);
+    const kept: { task: Task; branch: string }[] = [];
+    for (const task of superseded.slice(-5)) {
+      const branch = taskBranch(run, task);
+      if (await branchExists(run.workdir, branch)) kept.push({ task, branch });
+    }
+    return kept;
   }
 
   /** Starts every task whose dependencies are done, up to the parallel cap; finishes the run when nothing is left. */
@@ -997,7 +1027,15 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
         switch (task.phase) {
           case "work": {
             const current = mustRun(run.id);
-            const prompt = task.session && task.feedback ? (task.iterations && !interrupted ? fixPrompt(task.feedback) : retryPrompt(task.feedback)) + taskContractPrompt(current, task) : workerPrompt(current, task, agent, reviewer, deps, verify, task.feedback);
+            const fresh = !(task.session && task.feedback);
+            let kept = fresh && !task.iterations && task.attempt === 1 ? await keptWork(current) : [];
+            if (kept.length) {
+              // Reused files appear in this task's reviewed diff, so their authors count as this task's authors.
+              kept = kept.filter(({ task: source }) => !task.reviewerId || !authorsOf([source]).has(task.reviewerId));
+              const sources = [...authorsOf(kept.map(({ task: source }) => source))].filter((id) => id !== task.agentId && !task.previousAgentIds.includes(id));
+              if (sources.length) task = setTask(task.id, { previousAgentIds: [...task.previousAgentIds, ...sources] });
+            }
+            const prompt = !fresh ? (task.iterations && !interrupted ? fixPrompt(task.feedback!) : retryPrompt(task.feedback!)) + taskContractPrompt(current, task) : workerPrompt(current, task, agent, reviewer, deps, verify, task.feedback, kept);
             const res = await metered(run.id, task.id, undefined, "work")({ agent, mode: "worker", prompt, cwd, schema: handoffJsonSchema, resume: task.session ?? undefined, onLog: log, signal });
             if (res.session) task = setTask(task.id, { session: res.session });
             if (signal.aborted) throw new RunPaused();
@@ -1632,7 +1670,12 @@ Return JSON matching the supplied schema: summary, decisions, interfaces, blocke
 `;
 }
 
-function workerPrompt(run: Run, task: Task, agent: Agent, reviewer: Agent | null, deps: Task[], verify: string, notes: string | null) {
+function keptWorkPrompt(kept: { task: Task; branch: string }[]) {
+  if (!kept.length) return "";
+  return `\n## Unchecked work from replaced tasks\nThe Director re-planned around these failed tasks. Their files were never checked or merged, but Orchestra kept them on their branches. Reuse whatever helps your task instead of starting over: read them with \`git show <branch>:<path>\` or \`git diff HEAD <branch> -- <path>\` and write what you keep into your own files. Don't check out, merge or modify these branches.\n${kept.map(({ task, branch }) => `- ${task.title} (${task.key}), branch ${branch}${task.error ? `, failed with: ${clip(task.error, 500)}` : ""}\n  Files: ${task.handoff!.files.slice(0, 30).join(", ")}${task.handoff!.files.length > 30 ? ", …" : ""}`).join("\n")}\n`;
+}
+
+function workerPrompt(run: Run, task: Task, agent: Agent, reviewer: Agent | null, deps: Task[], verify: string, notes: string | null, kept: { task: Task; branch: string }[] = []) {
   const checks = [verify && `runs \`${verify}\``, reviewer && `asks ${reviewer.name} (${reviewer.role}) to review it`].filter(Boolean);
   return `You are ${agent.name}, the ${agent.role} on a software team coordinated by Orchestra.
 Your expertise: ${agent.expertise || "general software engineering"}
@@ -1650,7 +1693,7 @@ ${task.description}
 ${task.acceptance || "(none given)"}
 
 ${taskContractPrompt(run, task)}
-${deps.length ? `\n## Work already done by teammates (present in this directory)\n${deps.map((d) => `- ${d.title}: ${clip(d.summary ?? "", 1_500)}\nMerged commit: ${d.mergeCommit ?? "no file changes"}\nHandoff evidence: ${JSON.stringify(d.handoff && compactHandoff(d.handoff))}`).join("\n")}\n` : ""}${notes ? `\n## Problems to fix from an earlier attempt\n${notes}\n` : ""}
+${deps.length ? `\n## Work already done by teammates (present in this directory)\n${deps.map((d) => `- ${d.title}: ${clip(d.summary ?? "", 1_500)}\nMerged commit: ${d.mergeCommit ?? "no file changes"}\nHandoff evidence: ${JSON.stringify(d.handoff && compactHandoff(d.handoff))}`).join("\n")}\n` : ""}${keptWorkPrompt(kept)}${notes ? `\n## Problems to fix from an earlier attempt\n${notes}\n` : ""}
 ## Rules
 - Work only inside the current directory. Teammates work in parallel on other tasks of the plan, so stay within your task's scope.
 - Follow the project's documents in docs/ (product spec, UX, engineering design) where they exist.
