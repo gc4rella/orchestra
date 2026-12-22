@@ -134,7 +134,7 @@ test("conflict resolutions receive fresh verification and an independent review 
   const reviews = calls.filter((call) => call.prompt.includes("reviewing a teammate"));
   expect(reviews).toHaveLength(1);
   expect(reviews[0]!.agent.id).not.toBe(b.agentId);
-  expect(reviews[0]!.cwd).toContain(".candidate/integration");
+  expect(reviews[0]!.cwd).toContain(join(".candidate", b.key, "integration"));
   expect(b.handoff!.integration).toMatchObject({ conflictResolved: true, check: { ok: true, commit: b.mergeCommit }, review: { verdict: "approve" } });
   expect(git(workdir, "show", `${run.branch}:shared.txt`)).toBe("resolved");
 });
@@ -168,7 +168,7 @@ test("publishing refuses revision drift and run deletion unregisters nested cand
 test("a successful command that edits committed candidate files cannot publish passing evidence", async () => {
   const { db, scheduler, run, workdir, wait } = await fixture((dev) => ({
     summary: "Verification cannot change its subject", stage: "build", lessons: "",
-    verify: 'case "$PWD" in */.candidate/integration) echo changed > a.txt;; esac', tasks: [planTask("a", dev)],
+    verify: 'case "$PWD" in */.candidate/*/integration) echo changed > a.txt;; esac', tasks: [planTask("a", dev)],
   }), async (inv) => {
     await Bun.write(join(inv.cwd, "a.txt"), "original");
     return { ok: true, text: "implemented" };
@@ -214,4 +214,70 @@ test("changed file and directory inputs force a bounded worker pass with current
   expect(refreshedPrompt).toContain("cursor: string");
   expect(refreshedPrompt).toContain("schema.txt");
   expect(refreshedPrompt).toContain("git ls-tree");
+});
+
+test("parallel tasks check their integration candidates at the same time and publish in queue order", async () => {
+  let phaseOf!: (key: string) => string | undefined;
+  const context = await fixture((dev, qa) => ({
+    summary: "Parallel work", stage: "build", lessons: "",
+    verify: 'case "$PWD" in */.candidate/*) k=$(basename "$(dirname "$PWD")"); echo "start $k" >> ../../../checks.log; sleep 1; echo "end $k" >> ../../../checks.log;; esac',
+    tasks: [planTask("a", dev), planTask("b", qa)],
+  }), async (inv, key) => {
+    if (key === "b") while (phaseOf("a") !== "merge") await Bun.sleep(5);
+    await Bun.write(join(inv.cwd, `${key}.txt`), key);
+    return { ok: true, text: key };
+  });
+  const { db, scheduler, run, workdir, worktreeRoot, wait } = context;
+  phaseOf = (key) => db.listTasks(run.id).find((task) => task.key === key)?.phase;
+  scheduler.approve(run.id);
+  await wait(() => db.getRun(run.id)?.status === "completed");
+  const log = (await Bun.file(join(worktreeRoot, run.id, "checks.log")).text()).trim().split("\n");
+  // b started checking on top of a's candidate before a's check ended.
+  expect(log.slice(0, 2)).toEqual(["start a", "start b"]);
+  const tasks = Object.fromEntries(db.listTasks(run.id).map((task) => [task.key, task]));
+  expect(tasks.b!.handoff!.integration!.baselineCommit).toBe(tasks.a!.mergeCommit!);
+  expect(git(workdir, "rev-parse", run.branch)).toBe(tasks.b!.mergeCommit!);
+  expect(git(workdir, "show", `${run.branch}:a.txt`)).toBe("a");
+  expect(git(workdir, "show", `${run.branch}:b.txt`)).toBe("b");
+});
+
+test("a task checked on top of a rejected candidate rebuilds on the accepted revision", async () => {
+  let phaseOf!: (key: string) => string | undefined;
+  const context = await fixture((dev, qa) => ({
+    summary: "Rejected predecessor", stage: "build", lessons: "",
+    verify: 'case "$PWD" in */.candidate/a/integration) sleep 1; test -f fixed;; esac',
+    tasks: [planTask("a", dev), planTask("b", qa)],
+  }), async (inv, key) => {
+    if (key === "b") while (phaseOf("a") !== "merge") await Bun.sleep(5);
+    if (key === "a" && inv.resume) await Bun.write(join(inv.cwd, "fixed"), "yes");
+    await Bun.write(join(inv.cwd, `${key}.txt`), key);
+    return { ok: true, text: key, session: { id: "123e4567-e89b-42d3-a456-426614174000", costUsd: 0, tokens: 0 } };
+  });
+  const { db, scheduler, run, workdir, wait } = context;
+  phaseOf = (key) => db.listTasks(run.id).find((task) => task.key === key)?.phase;
+  scheduler.approve(run.id);
+  await wait(() => db.getRun(run.id)?.status === "completed");
+  const tasks = Object.fromEntries(db.listTasks(run.id).map((task) => [task.key, task]));
+  expect(tasks.a!).toMatchObject({ status: "done", iterations: 2 });
+  expect(tasks.b!).toMatchObject({ status: "done", iterations: 1 });
+  expect(tasks.b!.handoff!.integration!.baselineCommit).toBe(run.baseCommit);
+  expect(db.listLogs(run.id, tasks.b!.id).some((entry) => entry.text.includes("was not accepted; rebuilding"))).toBe(true);
+  expect(git(workdir, "rev-parse", run.branch)).toBe(tasks.a!.mergeCommit!);
+  for (const file of ["a.txt", "b.txt", "fixed"]) expect(git(workdir, "cat-file", "-t", `${run.branch}:${file}`)).toBe("blob");
+});
+
+test("checks in fresh candidate and acceptance checkouts reuse the dependencies a passing task check installed", async () => {
+  const installs = join(root, `installs-${sequence}.log`);
+  const { db, scheduler, run, wait } = await fixture((dev) => ({
+    summary: "Node project", stage: "build", lessons: "",
+    verify: `if [ -d node_modules ]; then echo reused >> ${installs}; else mkdir -p node_modules/pkg && echo fresh >> ${installs}; fi`,
+    tasks: [planTask("a", dev)],
+  }), async (inv) => {
+    await Bun.write(join(inv.cwd, "package.json"), '{"name":"app"}');
+    await Bun.write(join(inv.cwd, ".gitignore"), "node_modules/\n");
+    return { ok: true, text: "implemented" };
+  });
+  scheduler.approve(run.id);
+  await wait(() => db.getRun(run.id)?.status === "completed");
+  expect((await Bun.file(installs).text()).trim().split("\n")).toEqual(["fresh", "reused", "reused"]);
 });

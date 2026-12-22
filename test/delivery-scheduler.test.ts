@@ -187,7 +187,7 @@ test("same-timestamp evidence uses durable append order and an older pass cannot
 
 test("a final check that edits tracked files fails without dirtying the accepted integration workspace", async () => {
   const { db, scheduler, run, worktreeRoot, wait } = await fixture([requirement("behavior")], {
-    verify: 'case "$PWD" in */.candidate/integration|*/implement) ;; *) echo changed > ok.txt;; esac',
+    verify: 'case "$PWD" in */.candidate/*/integration|*/implement) ;; *) echo changed > ok.txt;; esac',
   });
   scheduler.approve(run.id);
   await wait(() => ["completed", "failed"].includes(db.getRun(run.id)!.status));

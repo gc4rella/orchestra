@@ -1,4 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join, sep } from "node:path";
 import type { Agent, LogKind, Plan, Run, ServerEvent, Task, RateLimitPolicy, QuotaWindow, CheckEvidence, Evidence, DeliveryPolicy, AgentEvent, Handoff, MergeCheck, CapacityLimit, CapacityProposal, CapacityTransfer, DirectorChatTurn, AuditInput, AuditRecord } from "../shared/types.ts";
@@ -21,6 +22,7 @@ import { skillsPrompt } from "./skills.ts";
 import { captureArtifacts, missingArtifacts, restoreArtifacts } from "./artifacts.ts";
 import { configurationFingerprint, runtimeManifest } from "./manifests.ts";
 import { createCallSlots } from "./concurrency.ts";
+import { createDependencyCache } from "./dependencies.ts";
 import { handoffJsonSchema, workerHandoff } from "./handoff.ts";
 import { knownTaskAuthors } from "./audit.ts";
 import { MAX_GLOBAL_WORKERS, MAX_PROVIDER_WORKERS, chooseReviewer, mergeRequirements, parallelism, recommendStrategy, requirementStatus, tasksOverlap } from "./delivery.ts";
@@ -28,7 +30,13 @@ import { MAX_GLOBAL_WORKERS, MAX_PROVIDER_WORKERS, chooseReviewer, mergeRequirem
 export class ConflictError extends Error {}
 export class NotFoundError extends Error {}
 class RunPaused extends Error {}
-class IntegrationProblem extends Error {}
+/** Withheld integration results. `finish` completes the message once the problem is known to concern the accepted revision. */
+class IntegrationProblem extends Error {
+  constructor(message: string, readonly finish?: () => Promise<string>) { super(message); }
+}
+
+type MergeEntry = { taskId: string; candidate: Promise<string | null>; published: Promise<boolean> };
+type CandidateOutcome = { commit: string } | { receipt: string } | { retry: true } | { problem: IntegrationProblem };
 
 function validateTimeouts(timeouts: Run["timeouts"]) {
   const values = [[timeouts.agentMs, RUN_TIMEOUT_BOUNDS.agentMinutes], [timeouts.checkMs, RUN_TIMEOUT_BOUNDS.checkMinutes]] as const;
@@ -72,7 +80,9 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
   }, getEnvironment: db.secretEnvironment, onSecrets: recordPreviewSecrets, getWorktrees: (id) => db.listTasks(id).filter((task) => task.status === "running" && task.stage !== "definition").map((task) => taskPath(task)) });
   /** Live agent processes, so cancel can stop them. Key: task id, or run id for the director. */
   const inflight = new Map<string, { runId: string; controller: AbortController }>();
-  /** Per-run chain that serializes merges into the integration worktree. */
+  /** Tasks integrating into each run, in publication order (see `integrate`). */
+  const mergeQueues = new Map<string, MergeEntry[]>();
+  /** Per-run chain that serializes publication into the integration worktree. */
   const mergeChains = new Map<string, Promise<unknown>>();
   /** Removal of a completed run's integration worktree; planning on the run again waits for it. */
   const cleanups = new Map<string, Promise<unknown>>();
@@ -94,7 +104,8 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
   };
 
   const integrationPath = (runId: string) => join(worktreeRoot, runId, "integration");
-  const candidatePath = (runId: string) => join(worktreeRoot, runId, ".candidate", "integration");
+  // Each task builds its own candidate, so several can be checked at once; the basename stays `integration` for agent tooling.
+  const candidatePath = (runId: string, task: Task) => join(worktreeRoot, runId, ".candidate", task.key, "integration");
   const taskPath = (task: Task) => join(worktreeRoot, task.runId, task.key);
   const taskBranch = (run: Run, task: Task) => `${run.branch}-${task.key}`;
   const authorsOf = (tasks: Task[]) => {
@@ -107,6 +118,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     return record;
   };
   const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+  const dependencies = createDependencyCache((runId) => join(worktreeRoot, runId, ".dependencies"));
   const runCheckFor = async (runId: string, cwd: string, command: string, signal: AbortSignal, timeoutMs: number) => {
     proceed(runId);
     const requestId = crypto.randomUUID();
@@ -117,7 +129,10 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     finally { pendingAcquisitions.delete(requestId); }
     try {
       proceed(runId);
-      return await runCheck(cwd, command, signal, timeoutMs);
+      const key = await dependencies.seed(runId, cwd);
+      const result = await runCheck(cwd, command, signal, timeoutMs);
+      if (result.ok && key && !signal.aborted) await dependencies.store(runId, cwd, key);
+      return result;
     } finally { release(); }
   };
 
@@ -186,11 +201,11 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     return [...commands.values()];
   }
 
-  async function checkRequirements(runId: string, cwd: string, scope: "acceptance" | "integration", signal: AbortSignal, taskId: string | null = null, force = false, checked?: CheckEvidence | null): Promise<string[]> {
+  async function checkRequirements(runId: string, cwd: string, scope: "acceptance" | "integration", signal: AbortSignal, taskId: string | null = null, force = false, checked?: CheckEvidence | null, settled: ReadonlySet<string> = new Set()): Promise<string[]> {
     const run = mustRun(runId);
     const task = taskId ? db.getTask(taskId) : null;
     const tasks = db.listTasks(runId).filter((t) => t.status !== "superseded");
-    const requirements = run.requirements.filter((r) => !task || r.kind === "command" && task.contract.requirementIds.includes(r.id) && !tasks.some((t) => t.id !== task.id && t.status !== "done" && t.contract.requirementIds.includes(r.id)));
+    const requirements = run.requirements.filter((r) => !task || r.kind === "command" && task.contract.requirementIds.includes(r.id) && !tasks.some((t) => t.id !== task.id && t.status !== "done" && !settled.has(t.id) && t.contract.requirementIds.includes(r.id)));
     const commit = await headCommit(cwd);
     const problems: string[] = [];
     const pending: typeof requirements = [];
@@ -840,7 +855,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
 
   function complete(runId: string, report: string) {
     const run = setRun(runId, { status: "completed", report, error: null });
-    cleanups.set(runId, Promise.all([removeWorktree(run.workdir, integrationPath(runId)), removeWorktree(run.workdir, join(worktreeRoot, runId, ".acceptance", "integration"))])
+    cleanups.set(runId, Promise.all([removeWorktree(run.workdir, integrationPath(runId)), removeWorktree(run.workdir, join(worktreeRoot, runId, ".acceptance", "integration")), rm(join(worktreeRoot, runId, ".dependencies"), { recursive: true, force: true })])
       .catch((e) => logger(runId, null)("error", `Worktree cleanup failed: ${errorText(e)}`))
       .finally(() => cleanups.delete(runId)));
     return run;
@@ -1015,24 +1030,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
           case "merge": {
             let mergeCommit: string | null;
             try {
-              mergeCommit = await withMergeLock(run.id, async () => {
-                proceed(run.id);
-                if (task.contract.inputs.length) {
-                  const accepted = await headCommit(integrationPath(run.id));
-                  const receipt = await taskMergeCommit(integrationPath(run.id), task.startCommit ?? run.baseCommit, `Merge ${task.key}: ${task.title}`);
-                  if (receipt) return receipt;
-                  const versions = await fingerprintInputs(cwd, accepted, task.contract.inputs);
-                  const changed = task.contract.inputs.filter((path) => task.contextVersions[path] !== versions[path]);
-                  if (changed.length) {
-                    const inputs = await describeInputs(cwd, accepted, changed);
-                    task = setTask(task.id, { contextVersions: versions });
-                    throw new IntegrationProblem(`Your declared inputs changed while you worked. The accepted revision is ${accepted}. Your result has been withheld until you reconcile it with this context and rerun checks.\n\n${inputs}\nUpdate your private task branch as needed using these exact Git objects. The accepted integration worktree belongs to Orchestra.`);
-                  }
-                }
-                return merge(run, task, agent, branch, signal, log, (integration) => {
-                  task = setTask(task.id, { handoff: { ...evidence(), integration } });
-                });
-              });
+              mergeCommit = await integrate(run, task, agent, branch, signal, log, (patch) => (task = setTask(task.id, patch)));
             } catch (e) {
               if (!(e instanceof IntegrationProblem)) throw e;
               problems(e.message);
@@ -1064,24 +1062,107 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     }
   }
 
-  /** Checks a detached candidate before the accepted run branch can advance. */
-  async function merge(run: Run, task: Task, agent: Agent, branch: string, signal: AbortSignal, log: (k: LogKind, t: string) => void, save: (integration: NonNullable<Handoff["integration"]>) => void) {
+  /**
+   * The run's merge queue, in the order tasks reach integration. Each task builds and checks its candidate on
+   * top of the candidate ahead of it while that one is still being checked, and publishes right after it. A
+   * result counts only once its baseline is the accepted revision; otherwise the task rebuilds on the new tail.
+   * Agent calls (conflict resolution, review) wait until the baseline is accepted, so speculation costs checks only.
+   */
+  async function integrate(run: Run, task: Task, agent: Agent, branch: string, signal: AbortSignal, log: (k: LogKind, t: string) => void, update: (patch: TaskPatch) => Task): Promise<string | null> {
+    const accepted = integrationPath(run.id);
+    const queue = mergeQueues.get(run.id) ?? [];
+    mergeQueues.set(run.id, queue);
+    let offer!: (commit: string | null) => void;
+    let offered = false;
+    let settle!: (published: boolean) => void;
+    const entry: MergeEntry = { taskId: task.id, candidate: new Promise((resolve) => { offer = resolve; }), published: new Promise((resolve) => { settle = resolve; }) };
+    const announce = (commit: string | null) => { offered = true; offer(commit); };
+    queue.push(entry);
+    let published = false;
+    try {
+      // A rebuild follows a task ahead that did not publish, so the queue ahead bounds the attempts.
+      for (let attempt = 0; ; attempt++) {
+        if (attempt > MAX_GLOBAL_WORKERS * 4) throw new Error("The integration candidate kept being rebuilt; retry the task");
+        if (offered) { entry.candidate = new Promise((resolve) => { offer = resolve; }); offered = false; }
+        if (signal.aborted) throw new RunPaused();
+        const ahead = queue.slice(0, queue.indexOf(entry));
+        const previous = ahead.at(-1);
+        const speculative = previous ? await previous.candidate : null;
+        if (previous && !speculative) { await previous.published; continue; }
+        const baseline = speculative ?? await headCommit(accepted);
+        if (previous) log("system", `Checking ${task.key} on top of ${db.getTask(previous.taskId)?.key ?? "the task"} ahead in the merge queue`);
+        let outcome: CandidateOutcome;
+        try {
+          outcome = await buildCandidate(run, task, agent, branch, baseline, !!previous, new Set(ahead.map((e) => e.taskId)), signal, log, update, announce);
+        } catch (e) {
+          if (!(e instanceof IntegrationProblem)) throw e;
+          outcome = { problem: e };
+        }
+        if ("receipt" in outcome) { published = true; return outcome.receipt; }
+        if ((previous && !await previous.published) || await headCommit(accepted) !== baseline) {
+          log("system", `Work ahead of ${task.key} in the merge queue was not accepted; rebuilding its candidate`);
+          continue;
+        }
+        if ("problem" in outcome) throw new IntegrationProblem(outcome.problem.finish ? await outcome.problem.finish() : outcome.problem.message);
+        if ("retry" in outcome) continue;
+        const cwd = candidatePath(run.id, task);
+        const done = await withMergeLock(run.id, async () => {
+          proceed(run.id);
+          if (await headCommit(accepted) !== baseline) return false;
+          try { await publishCandidate(accepted, cwd, baseline, outcome.commit); }
+          catch (e) { throw new IntegrationProblem(errorText(e)); }
+          return true;
+        });
+        if (!done) continue;
+        published = true;
+        setRun(run.id, { acceptedCommit: outcome.commit });
+        void previews.refresh(run.id);
+        await removeWorktree(run.workdir, cwd);
+        return outcome.commit === baseline ? null : outcome.commit;
+      }
+    } finally {
+      queue.splice(queue.indexOf(entry), 1);
+      if (!queue.length) mergeQueues.delete(run.id);
+      if (!offered) offer(null);
+      settle(published);
+    }
+  }
+
+  /** Builds and checks a detached candidate of the task's branch merged onto `baseline`, leaving the accepted worktree unchanged. */
+  async function buildCandidate(run: Run, task: Task, agent: Agent, branch: string, baseline: string, speculative: boolean, settled: ReadonlySet<string>, signal: AbortSignal, log: (k: LogKind, t: string) => void, update: (patch: TaskPatch) => Task, announce: (commit: string) => void): Promise<CandidateOutcome> {
     if (signal.aborted) throw new Error("cancelled");
     const accepted = integrationPath(run.id);
-    const cwd = candidatePath(run.id);
-    const before = await headCommit(accepted);
+    const cwd = candidatePath(run.id, task);
     const message = `Merge ${task.key}: ${task.title}`;
     const receipt = await taskMergeCommit(accepted, task.startCommit ?? run.baseCommit, message);
-    if (receipt) return receipt;
+    if (receipt) { announce(await headCommit(accepted)); return { receipt }; }
+    const save = (integration: NonNullable<Handoff["integration"]>) => {
+      task = update({ handoff: { ...task.handoff ?? { text: task.summary ?? "", files: [], check: null, review: null }, integration } });
+    };
+    if (task.contract.inputs.length) {
+      const versions = await fingerprintInputs(taskPath(task), baseline, task.contract.inputs);
+      const changed = task.contract.inputs.filter((path) => task.contextVersions[path] !== versions[path]);
+      if (changed.length) {
+        const inputs = await describeInputs(taskPath(task), baseline, changed);
+        const problem = `Your declared inputs changed while you worked. The accepted revision is ${baseline}. Your result has been withheld until you reconcile it with this context and rerun checks.\n\n${inputs}\nUpdate your private task branch as needed using these exact Git objects. The accepted integration worktree belongs to Orchestra.`;
+        // Only recorded once the baseline is accepted, so a rebuilt candidate compares against the context the worker actually saw.
+        throw new IntegrationProblem(problem, async () => { task = update({ contextVersions: versions }); return problem; });
+      }
+    }
     let state = task.handoff?.integration;
     let reusable = false;
-    if (state?.baselineCommit === before && existsSync(cwd)) {
+    if (state?.baselineCommit === baseline && existsSync(cwd)) {
       try { await assertWorktreeRevision(cwd, state.candidateCommit); reusable = true; } catch { /* Rebuild an interrupted or altered candidate. */ }
     }
     if (!reusable) {
-      await openDetachedWorktree(run.workdir, cwd, before);
+      await openDetachedWorktree(run.workdir, cwd, baseline);
       const { conflicts } = await mergeBranch(cwd, branch, message);
       if (conflicts.length) {
+        if (speculative) {
+          await abortMerge(cwd);
+          log("system", `${task.key} conflicts with work ahead in the merge queue in ${conflicts.join(", ")}; it resolves them once that work is accepted`);
+          return { retry: true };
+        }
         log("system", `Merge conflict in ${conflicts.join(", ")}; ${agent.name} is resolving an isolated candidate`);
         try {
           const selectedSkills = agent.skills.filter((skill) => task.contract.skillIds === undefined || task.contract.skillIds.includes(skill.id));
@@ -1096,10 +1177,12 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
         }
         log("system", "Merge conflict resolved; the candidate needs fresh checks and independent review");
       }
-      state = { baselineCommit: before, candidateCommit: await headCommit(cwd), conflictResolved: conflicts.length > 0, check: null, review: null };
+      state = { baselineCommit: baseline, candidateCommit: await headCommit(cwd), conflictResolved: conflicts.length > 0, check: null, review: null };
       save(state);
     }
     if (!state) throw new Error("Missing integration candidate checkpoint");
+    // Work behind this task in the queue can start checking on top of this candidate now.
+    announce(state.candidateCommit);
     const verify = run.plan?.verify ?? "";
     if (verify && (!state.check?.ok || state.check.command !== verify || state.check.commit !== state.candidateCommit)) {
       log("system", `Checking integration candidate ${state.candidateCommit}: ${verify}`);
@@ -1112,8 +1195,12 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
       save(state);
       recordEvidence(run.id, task.id, "integration", state.candidateCommit, state.check!, "orchestra:integration", task.contract.requirementIds);
       if (!result.ok) {
-        const diagnosis = await diagnoseIntegration(run, task, before, await headCommit(taskPath(task)), verify, signal, log);
-        throw new IntegrationProblem(`The integration verify command failed on candidate ${state.candidateCommit}. The accepted revision ${before} is unchanged.\nReproduce with \`${verify}\` using the candidate at ${cwd}.\n${result.output.trim()}\n\n${diagnosis}\nRepair your task branch to work with the accepted revision; do not modify the accepted integration worktree.`);
+        const candidate = state.candidateCommit;
+        // Diagnosis replays checks, so it waits until this failure is known to be about the accepted revision.
+        throw new IntegrationProblem(`The integration verify command failed on candidate ${candidate}.`, async () => {
+          const diagnosis = await diagnoseIntegration(run, task, baseline, await headCommit(taskPath(task)), verify, signal, log);
+          return `The integration verify command failed on candidate ${candidate}. The accepted revision ${baseline} is unchanged.\nReproduce with \`${verify}\` using the candidate at ${cwd}.\n${result.output.trim()}\n\n${diagnosis}\nRepair your task branch to work with the accepted revision; do not modify the accepted integration worktree.`;
+        });
       }
     }
     if (state.conflictResolved && state.review?.verdict !== "approve") {
@@ -1122,27 +1209,19 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
       const reviewer = (task.reviewerId && !authors.has(task.reviewerId) && db.getAgent(task.reviewerId)) || chooseReviewer(reviewers, authors, `${task.contract.ui ? "Rendered UI visual fidelity. " : ""}${task.title} ${task.description}`)?.agent;
       if (!reviewer) throw new IntegrationProblem("The conflict resolution needs an independent reviewer. Add another team member or assign a reviewer before retrying.");
       log("system", `${reviewer.name} is independently reviewing the resolved integration candidate`);
-      let review = await invokeReview(metered(run.id, task.id, undefined, "integration-review"), { reviewer, task, author: agent.name, diff: await diffText(cwd, before), cwd, checks: reviewChecks(run.id, state.candidateCommit, "integration"), onLog: log, signal });
+      let review = await invokeReview(metered(run.id, task.id, undefined, "integration-review"), { reviewer, task, author: agent.name, diff: await diffText(cwd, baseline), cwd, checks: reviewChecks(run.id, state.candidateCommit, "integration"), onLog: log, signal });
       if (signal.aborted) throw new RunPaused();
       try { await assertWorktreeRevision(cwd, state.candidateCommit); }
       catch (e) { review = { verdict: "changes", findings: `${review.findings}\n${errorText(e)}` }; }
       state = { ...state, review };
       save(state);
       recordEvidence(run.id, task.id, "integration", state.candidateCommit, { command: "independent integration review", ok: review.verdict === "approve", output: review.findings }, `reviewer:${reviewer.id}`, task.contract.requirementIds);
-      if (review.verdict === "changes") throw new IntegrationProblem(`${reviewer.name} requested changes to the integration candidate:\n${review.findings}\nThe accepted revision is unchanged. Repair your task branch to account for ${before}.`);
+      if (review.verdict === "changes") throw new IntegrationProblem(`${reviewer.name} requested changes to the integration candidate:\n${review.findings}\nThe accepted revision is unchanged. Repair your task branch to account for ${baseline}.`);
     }
     if (signal.aborted) throw new RunPaused();
-    const acceptanceProblems = await checkRequirements(run.id, cwd, "integration", signal, task.id, false, state.check);
-    if (acceptanceProblems.length) throw new IntegrationProblem(`The integration candidate did not satisfy its requirements:\n${acceptanceProblems.join("\n")}\nThe accepted revision ${before} is unchanged. Repair your task branch.`);
-    try {
-      await publishCandidate(accepted, cwd, before, state.candidateCommit);
-    } catch (e) {
-      throw new IntegrationProblem(errorText(e));
-    }
-    setRun(run.id, { acceptedCommit: state.candidateCommit });
-    void previews.refresh(run.id);
-    await removeWorktree(run.workdir, cwd);
-    return state.candidateCommit === before ? null : state.candidateCommit;
+    const acceptanceProblems = await checkRequirements(run.id, cwd, "integration", signal, task.id, false, state.check, settled);
+    if (acceptanceProblems.length) throw new IntegrationProblem(`The integration candidate did not satisfy its requirements:\n${acceptanceProblems.join("\n")}\nThe accepted revision ${baseline} is unchanged. Repair your task branch.`);
+    return { commit: state.candidateCommit };
   }
 
   async function diagnoseIntegration(run: Run, task: Task, baseline: string, isolated: string, command: string, signal: AbortSignal, log: (k: LogKind, t: string) => void) {
