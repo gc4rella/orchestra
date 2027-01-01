@@ -216,8 +216,25 @@ export type PreviewState = {
   output: string;
 };
 export type RunMilestone = { at: number; elapsedMs: number; commit: string | null; draft?: boolean };
+/** The run's pull request on GitHub, kept while publishing and after it fails so the workspace can show why. */
+export type PullRequestState = {
+  status: "publishing" | "published" | "failed";
+  /** `owner/name` (or `host/owner/name`) of the GitHub repository. */
+  repository: string | null;
+  number: number | null;
+  url: string | null;
+  base: string | null;
+  /** Accepted revision pushed to the run branch. */
+  commit: string | null;
+  error: string | null;
+  updatedAt: number;
+};
+
 export type RunControl = {
   configuration: string;
+  /** Push the accepted build and open its pull request when the run completes. */
+  autoPublish: boolean;
+  pullRequest: PullRequestState | null;
   delivery: DeliveryPolicy;
   requirements: Requirement[];
   acceptedCommit: string | null;
@@ -251,7 +268,7 @@ export type RunControl = {
   history: RunHistory[];
 };
 export const defaultRunControl = (): RunControl => ({
-  configuration: "",
+  configuration: "", autoPublish: false, pullRequest: null,
   delivery: defaultDeliveryPolicy(), requirements: [], acceptedCommit: null, firstRunnable: null, firstAccepted: null, recommendation: null,
   preview: { enabled: false, command: "" },
   rateLimitPolicy: null, quotaWait: null, capacityLimits: [],

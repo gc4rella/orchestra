@@ -1710,6 +1710,23 @@ dd {
 .merge-readiness-form .button {
   min-height: 44px;
 }
+.merge-readiness-form label.autonomy-option {
+  flex: 0 0 auto;
+  align-self: center;
+}
+.pull-request {
+  display: grid;
+  gap: 12px;
+}
+.pull-request > p {
+  margin: 0;
+}
+.pull-request-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
 .merge-readiness-status,
 .merge-readiness-revisions {
   display: flex;

@@ -369,11 +369,11 @@ export function openDb(path = join(orchestraHome(), "orchestra.db")) {
       .map((r) => ({ id: r.id, runId: r.source_run_id, commit: r.source_commit, text: r.text, evidenceIds: JSON.parse(r.evidence_json) as string[], status: r.status, createdAt: r.created_at })),
     setLessonStatus: (workdir: string, id: string, status: "accepted" | "retired") => db.query("UPDATE project_lessons SET status = ? WHERE id = ? AND workdir = ?").run(status, id, workdir).changes > 0,
     createRun: (
-      r: Pick<Run, "id" | "prompt" | "workdir" | "directorAgentId" | "baseCommit" | "branch" | "warning"> & { delivery?: DeliveryPolicy; preview?: Run["preview"]; teamId?: string | null; autonomous?: boolean; continuous?: boolean; autoContinueOnRateLimit?: boolean; rateLimitPolicy?: RateLimitPolicy | null; checkCommand?: string; limits?: Run["limits"]; timeouts?: Run["timeouts"] },
+      r: Pick<Run, "id" | "prompt" | "workdir" | "directorAgentId" | "baseCommit" | "branch" | "warning"> & { delivery?: DeliveryPolicy; preview?: Run["preview"]; teamId?: string | null; autonomous?: boolean; continuous?: boolean; autoContinueOnRateLimit?: boolean; rateLimitPolicy?: RateLimitPolicy | null; checkCommand?: string; limits?: Run["limits"]; timeouts?: Run["timeouts"]; autoPublish?: boolean },
     ): Run => {
       db.query(
         "INSERT INTO runs (id, prompt, workdir, team_id, director_agent_id, status, base_commit, branch, warning, autonomous, created_at, control_json) VALUES (?, ?, ?, ?, ?, 'planning', ?, ?, ?, ?, ?, ?)",
-      ).run(r.id, r.prompt, r.workdir, r.teamId ?? null, r.directorAgentId, r.baseCommit, r.branch, r.warning, r.autonomous ? 1 : 0, Date.now(), JSON.stringify({ ...defaultRunControl(), delivery: r.delivery ?? defaultDeliveryPolicy(), acceptedCommit: r.baseCommit, preview: r.preview ?? defaultRunControl().preview, rateLimitPolicy: r.rateLimitPolicy ?? null, continuous: r.continuous ?? false, autoContinueOnRateLimit: r.autoContinueOnRateLimit ?? false, checkCommand: r.checkCommand ?? "", limits: r.limits ?? null, timeouts: r.timeouts ?? { ...DEFAULT_RUN_TIMEOUTS } }));
+      ).run(r.id, r.prompt, r.workdir, r.teamId ?? null, r.directorAgentId, r.baseCommit, r.branch, r.warning, r.autonomous ? 1 : 0, Date.now(), JSON.stringify({ ...defaultRunControl(), delivery: r.delivery ?? defaultDeliveryPolicy(), acceptedCommit: r.baseCommit, preview: r.preview ?? defaultRunControl().preview, rateLimitPolicy: r.rateLimitPolicy ?? null, continuous: r.continuous ?? false, autoContinueOnRateLimit: r.autoContinueOnRateLimit ?? false, checkCommand: r.checkCommand ?? "", limits: r.limits ?? null, timeouts: r.timeouts ?? { ...DEFAULT_RUN_TIMEOUTS }, autoPublish: r.autoPublish ?? false }));
       return getRun(r.id)!;
     },
     transaction: <T>(fn: () => T): T => db.transaction(fn)(),
@@ -461,6 +461,8 @@ export function openDb(path = join(orchestraHome(), "orchestra.db")) {
         recordAudit({ kind: "task-phase", runId: task.runId, taskId: task.id, agentId: task.agentId, attempt: task.attempt, phase: task.phase, status: "failed", commit: null });
       }
       db.query("UPDATE director_chat SET status = 'failed', error = 'Reply interrupted by server restart. Send your question again.' WHERE status = 'pending'").run();
+      db.query(`UPDATE runs SET control_json = json_set(control_json, '$.pullRequest.status', 'failed', '$.pullRequest.error', 'Publishing was interrupted by a server restart. Publish again.')
+        WHERE json_extract(control_json, '$.pullRequest.status') = 'publishing'`).run();
       for (const run of db.query<RunRow, []>("SELECT * FROM runs WHERE status IN ('planning', 'running', 'pausing') OR (status = 'paused' AND json_extract(control_json, '$.rateLimitResumeAt') IS NOT NULL)").all().map(toRun)) {
         const control: RunControl = { ...run, activeElapsedMs: run.activeElapsedMs + (run.activeSince === null ? 0 : Date.now() - run.activeSince), activeSince: null, rateLimitResumeAt: null, pauseReason: "Interrupted by server restart" };
         db.query("UPDATE runs SET control_json = ? WHERE id = ?").run(JSON.stringify(Object.fromEntries(Object.keys(defaultRunControl()).map((k) => [k, control[k as keyof RunControl]]))), run.id);

@@ -53,6 +53,8 @@ Choose **Chat with Director** to open a side conversation at any point in a run,
 
 A run that is not working (finished, failed, cancelled or paused) can be deleted from its workspace. That removes its history, output, worktrees and task branches. Its `orchestra/<run>` branch is kept unless you also choose to delete it.
 
+To ship a completed run as a GitHub pull request, choose **Changes → Open pull request**, or tick **Options → How the team works → Open a pull request when the run finishes** before starting it. Orchestra pushes the exact accepted revision to the run's `orchestra/<run>` branch on the project's `origin` remote (or its only remote) and opens a pull request into the repository's default branch, or a branch you name, with the brief, the Director's verification report and each requirement's status. This needs the [GitHub CLI](https://cli.github.com) signed in (`gh auth login`) and push access with your own git credentials. When a later cycle or a round of review fixes is accepted, **Update pull request** pushes the new revision to the same branch and refreshes the description; automatic publishing does this on its own. Orchestra never force-pushes: if the remote branch has commits the run doesn't have, publishing stops and says so. Your checkout and other branches are not changed.
+
 For a completed run, open **Changes → Check before merging** to compare the accepted revision with a local target branch. The check leaves your checkout, staged changes and branches untouched, and shows any conflicting paths. A clean result offers a manual merge command pinned to the checked commit. This is a local conflict check; it does not fetch remote changes or rerun tests on the combined result. Git 2.38 or newer is required.
 
 ## How it works

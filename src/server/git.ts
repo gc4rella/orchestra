@@ -30,6 +30,29 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return r.stdout;
 }
 
+/** The remote a run is published to: `origin` when present, otherwise the only remote. Its fetch URL names the repository; git pushes to its push URL. */
+export async function publishRemote(repo: string): Promise<{ name: string; url: string }> {
+  const names = (await git(repo, "remote")).split("\n").filter(Boolean);
+  const name = names.includes("origin") ? "origin" : names.length === 1 ? names[0]! : null;
+  if (!name) throw new WorkspaceError(names.length ? "The project has several remotes and none is named origin. Name its GitHub remote origin to publish." : "The project has no git remote. Add its GitHub repository as origin to publish.");
+  return { name, url: await git(repo, "remote", "get-url", name) };
+}
+
+/** Pushes exactly `commit` to `branch` on `remote`, never forcing: commits the run doesn't have are not overwritten. */
+export async function pushCommit(repo: string, remote: string, commit: string, branch: string) {
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit)) throw new WorkspaceError("Only a full accepted revision can be published");
+  const proc = Bun.spawn(["git", "push", "--porcelain", "--", remote, `${commit}:refs/heads/${branch}`], {
+    cwd: repo, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  if (code === 0) return;
+  if (proc.signalCode) throw new WorkspaceError(`git push to ${remote} timed out`);
+  if (/\[rejected\]|non-fast-forward|fetch first/.test(`${stdout}\n${stderr}`)) {
+    throw new WorkspaceError(`${branch} on ${remote} has commits this run doesn't have. Orchestra won't overwrite them; delete or rename that branch on ${remote} to publish again.`);
+  }
+  throw new WorkspaceError(`git push to ${remote} failed: ${(stderr || stdout).trim().split("\n").slice(-6).join("\n")}`);
+}
+
 /** A depth-1 clone of a public repository; fails instead of prompting for credentials or hanging. */
 export async function cloneShallow(url: string, dest: string) {
   const proc = Bun.spawn(["git", "clone", "--depth", "1", "--quiet", "--", url, dest], {
