@@ -36,9 +36,9 @@ export function IssueIntakeEditor({ workdir, team, checkCommand, limits }: { wor
       setBusy(false);
     }
   };
-  const save = (enabled: boolean) => {
+  const save = () => {
     if (!team) { setError("Pick a team first: its Director plans each issue's run."); return; }
-    const intake: IssueIntake = { enabled, label: label.trim(), teamId: team.id, checkCommand: checkCommand.trim(), limits };
+    const intake: IssueIntake = { enabled: true, label: label.trim(), teamId: team.id, checkCommand: checkCommand.trim(), limits };
     void call("/api/projects/intake", { workdir, intake }, "PUT");
   };
 
@@ -58,11 +58,12 @@ export function IssueIntakeEditor({ workdir, team, checkCommand, limits }: { wor
     <div className="merge-readiness-form">
       <label>Issue label
         <input className="mono" maxLength={50} value={label} disabled={busy || !status} onChange={(e) => setLabel(e.target.value.replace(/[\r\n,]/g, ""))}
-          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); save(true); } }} />
+          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); save(); } }} />
       </label>
-      <Button variant="small" type="button" disabled={busy || !status || !label.trim()} onClick={() => save(true)}>{on ? "Save" : "Turn on"}</Button>
+      <Button variant="small" type="button" disabled={busy || !status || !label.trim()} onClick={() => save()}>{on ? "Save" : "Turn on"}</Button>
       {on && <Button variant="small" type="button" disabled={busy} onClick={() => void call("/api/projects/intake/poll", { workdir })}>Check now</Button>}
-      {on && <Button variant="small" type="button" disabled={busy} onClick={() => save(false)}>Turn off</Button>}
+      {/* Turning off keeps the saved settings, so it can't fail on unsaved edits elsewhere on the page. */}
+      {on && <Button variant="small" type="button" disabled={busy} onClick={() => void call("/api/projects/intake", { workdir, intake: { ...intake, enabled: false } }, "PUT")}>Turn off</Button>}
     </div>
     {error && <Notice>{error}</Notice>}
     {status?.error && <p className="field-error" role="alert">Last check failed: {status.error}</p>}
