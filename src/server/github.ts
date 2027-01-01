@@ -85,12 +85,16 @@ export function createGitHub(gh = "gh") {
     return JSON.parse(r.stdout) as T;
   }
 
-  /** One page (from 1) of open issues carrying `label`, oldest first. Pull requests are left out. */
-  async function listIssues(cwd: string, repository: string, label: string, page = 1): Promise<GitHubIssue[]> {
+  /**
+   * One page (from 1) of open issues carrying `label`, oldest first. Pull requests are left out of `issues`, so `full`
+   * (the API returned a whole page) is what says whether another page may follow.
+   */
+  async function listIssues(cwd: string, repository: string, label: string, page = 1): Promise<{ issues: GitHubIssue[]; full: boolean }> {
     const query = new URLSearchParams({ labels: label, state: "open", sort: "created", direction: "asc", per_page: String(ISSUE_PAGE), page: String(page) });
     const items = await rest<{ number: number; title: string | null; body: string | null; html_url: string; pull_request?: unknown }[]>(cwd, repository, `issues?${query}`);
-    return items.filter((i) => !i.pull_request && Number.isInteger(i.number) && i.number > 0 && typeof i.html_url === "string")
+    const issues = items.filter((i) => !i.pull_request && Number.isInteger(i.number) && i.number > 0 && typeof i.html_url === "string")
       .map((i) => ({ number: i.number, title: String(i.title ?? ""), body: String(i.body ?? ""), url: i.html_url }));
+    return { issues, full: items.length >= ISSUE_PAGE };
   }
 
   return { defaultBranch, findPullRequest, openPullRequest, listIssues };

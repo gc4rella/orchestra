@@ -59,7 +59,10 @@ function fakeGitHub(issues: GitHubIssue[]) {
     defaultBranch: async () => "main",
     listIssues: async (_cwd, _repository, label, page = 1) => {
       labels.push(label);
-      return [...issues].sort((a, b) => a.number - b.number).slice((page - 1) * ISSUE_PAGE, page * ISSUE_PAGE);
+      const all = [...issues].sort((a, b) => a.number - b.number).slice((page - 1) * ISSUE_PAGE, page * ISSUE_PAGE);
+      // A labeled pull request takes a place on the page but isn't an issue.
+      const pulls = all.filter((i) => i.title.startsWith("PR"));
+      return { issues: all.filter((i) => !pulls.includes(i)), full: all.length >= ISSUE_PAGE };
     },
     findPullRequest: async () => null,
     openPullRequest: async (_cwd, input) => { opened.push(input); return { number: 10, url: "https://github.com/acme/app/pull/10", created: true }; },
@@ -127,13 +130,33 @@ describe("issue intake", () => {
 
   test("pages past issues it has already taken", async () => {
     const { repo, repository } = await project();
-    const { github } = fakeGitHub(Array.from({ length: ISSUE_PAGE + 1 }, (_, i) => issue(i + 1)));
-    for (let n = 1; n <= ISSUE_PAGE; n++) db.claimIntakeIssue(repo, { repository, number: n, title: "", url: "" });
+    const { github } = fakeGitHub(Array.from({ length: ISSUE_PAGE + 1 }, (_, i) => issue(i + 1, i === 0 ? "PR with the label" : undefined)));
+    for (let n = 2; n <= ISSUE_PAGE; n++) db.claimIntakeIssue(repo, { repository, number: n, title: "", url: "" });
     const started: number[] = [];
     const intake = createIntake({ db, github, scheduler: { startRun: async (input) => { started.push(input.issue!.number); throw new Error("stop here"); } } });
     db.setIssueIntake(repo, intakeFor());
     await intake.poll(repo);
     expect(started).toEqual([ISSUE_PAGE + 1]);
+  });
+
+  test("fetches the base from the push URL's repository when origin pushes to a fork", async () => {
+    const { repo, remoteMain } = await project();
+    const fork = join(root, `fork-${sequence}.git`);
+    git(root, "init", "--bare", "--quiet", "-b", "main", fork);
+    git(repo, "remote", "set-url", "--push", "origin", `https://git.example.com/me/fork${sequence}.git`);
+    git(repo, "config", `url.${fork}.insteadOf`, `https://git.example.com/me/fork${sequence}.git`);
+    git(repo, "push", "--quiet", fork, "HEAD:refs/heads/main");
+    const forkMain = git(fork, "rev-parse", "refs/heads/main");
+    expect(forkMain).not.toBe(remoteMain);
+    const { github, labels } = fakeGitHub([issue(1)]);
+    const repositories: string[] = [];
+    github.listIssues = async (_cwd, repository) => { repositories.push(repository); labels.push("x"); return { issues: [issue(1)], full: false }; };
+    let base = "";
+    const intake = createIntake({ db, github, scheduler: { startRun: async (input) => { base = input.baseCommit!; throw new Error("stop here"); } } });
+    db.setIssueIntake(repo, intakeFor());
+    await intake.poll(repo);
+    expect(repositories).toEqual([`git.example.com/me/fork${sequence}`]);
+    expect(base).toBe(forkMain);
   });
 
   test("turning intake off while a poll waits on GitHub starts nothing and frees the issue", async () => {

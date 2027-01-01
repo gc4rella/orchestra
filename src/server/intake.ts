@@ -2,7 +2,7 @@ import type { IntakeStatus, IssueIntake, RunIssue } from "../shared/types.ts";
 import type { Db } from "./db.ts";
 import { clip } from "./director.ts";
 import { fetchBranch, publishRemote, WorkspaceError } from "./git.ts";
-import { ISSUE_PAGE, parseRemoteRepository, type GitHub, type GitHubIssue } from "./github.ts";
+import { parseRemoteRepository, type GitHub, type GitHubIssue } from "./github.ts";
 import type { Scheduler } from "./scheduler.ts";
 
 export const INTAKE_INTERVAL_MS = 5 * 60_000;
@@ -45,13 +45,14 @@ export function createIntake({ db, scheduler, github, intervalMs = INTAKE_INTERV
     if (!repository) throw new WorkspaceError(`Remote ${remote.name} is not a GitHub repository URL`);
     // Page past issues taken before, which stay open while their pull requests wait for review.
     for (let page = 1; page <= MAX_PAGES; page++) {
-      const issues: GitHubIssue[] = await github.listIssues(workdir, repository, intake.label, page);
+      const { issues, full }: { issues: GitHubIssue[]; full: boolean } = await github.listIssues(workdir, repository, intake.label, page);
       for (const found of issues) {
         const issue: RunIssue = { repository, number: found.number, title: clip(found.title, 200), url: found.url };
         if (!db.claimIntakeIssue(workdir, issue)) continue;
         let baseCommit: string;
         try {
-          baseCommit = await fetchBranch(workdir, remote.name, await github.defaultBranch(workdir, repository));
+          // From the same URL the repository was read from (the push URL when set), not the remote's fetch URL.
+          baseCommit = await fetchBranch(workdir, remote.name, remote.url, await github.defaultBranch(workdir, repository));
         } catch (e) {
           db.releaseIntakeIssue(workdir, repository, issue.number); // nothing started: take it again on the next poll
           throw e;
@@ -73,7 +74,7 @@ export function createIntake({ db, scheduler, github, intervalMs = INTAKE_INTERV
         }
         return;
       }
-      if (issues.length < ISSUE_PAGE) return;
+      if (!full) return;
     }
   }
 
