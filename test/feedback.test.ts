@@ -45,11 +45,23 @@ describe("feedbackToAddress", () => {
     expect(found!.failed.map((c) => c.name)).toEqual(["lint"]);
     expect(found!.comments.map((c) => c.body)).toEqual(["Human comment", "P1: handle null", "Needs tests"]);
     const prompt = feedbackPrompt(pr, found!, new Map([["lint", "error: x is unused"]]));
+    expect(feedbackToAddress(pr, feedback({ comments: [note({ createdAt: pushedAt })] }))).not.toBeNull();
     expect(prompt).toContain("Pull request #5");
     expect(prompt).toContain("- lint (failure): https://github.com/acme/app/actions/runs/1/job/2");
     expect(prompt).toContain("error: x is unused");
     expect(prompt).toContain("- codex[bot] on src/a.ts:3: P1: handle null");
     expect(prompt).toContain("- lee (requested changes): Needs tests");
+  });
+
+  test("long job logs leave room for every failing check and comment", () => {
+    const failed = ["a", "b", "c", "d"].map((name) => ({ name, status: "completed", conclusion: "failure", url: null }));
+    const comments = Array.from({ length: 8 }, (_, i) => note({ body: `Comment ${i} ${"x".repeat(2_500)}` }));
+    const found = feedbackToAddress(pr, feedback({ checks: failed, comments }))!;
+    const prompt = feedbackPrompt(pr, found, new Map(failed.map((c) => [c.name, `log of ${c.name}\n${"y".repeat(10_000)}`])));
+    expect(prompt.length).toBeLessThanOrEqual(18_000);
+    for (const c of failed) expect(prompt).toContain(`- ${c.name} (failure)`);
+    for (let i = 0; i < 8; i++) expect(prompt).toContain(`Comment ${i} `);
+    expect(prompt).toContain("End of the failed steps' log");
   });
 });
 

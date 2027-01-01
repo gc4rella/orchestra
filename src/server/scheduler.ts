@@ -1684,10 +1684,13 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
       if (!repository) throw new WorkspaceError(`Remote ${remote.name} is not a GitHub repository URL`);
       const base = options.base ?? (previous?.repository === repository ? previous.base : null) ?? await github.defaultBranch(run.workdir, repository);
       if (base === run.branch) throw new ConflictError("Choose the branch the pull request merges into, rather than the run branch");
+      // Feedback counts from the second the push starts (GitHub's timestamps have whole seconds), so a comment made
+      // while the pull request is being updated is still about this revision.
+      const pushedAt = Math.floor(now() / 1000) * 1000;
       await pushCommit(run.workdir, remote.name, commit, run.branch);
       const pr = await github.openPullRequest(run.workdir, { repository, branch: run.branch, base, title: pullRequestTitle(run.prompt), body: pullRequestBody(mustRun(runId), db.listEvidence(runId), commit, repository), draft: options.draft ?? false });
       log("system", `${pr.created ? "Opened" : "Updated"} pull request #${pr.number} into ${base}: ${pr.url}`);
-      return setRun(runId, { pullRequest: state({ status: "published", repository, number: pr.number, url: pr.url, base, commit, pushedAt: now() }) });
+      return setRun(runId, { pullRequest: state({ status: "published", repository, number: pr.number, url: pr.url, base, commit, pushedAt }) });
     })().catch((e) => {
       log("error", `Publishing the pull request failed: ${errorText(e)}`);
       if (db.getRun(runId)) setRun(runId, { pullRequest: state({ status: "failed", error: errorText(e) }) });

@@ -20,24 +20,33 @@ export function feedbackToAddress(pr: PullRequestState, feedback: PullRequestFee
   if (feedback.checks.some((c) => c.status !== "completed")) return null;
   const failed = feedback.checks.filter((c) => c.conclusion && FAILED.has(c.conclusion));
   const since = pr.pushedAt ?? pr.updatedAt;
-  const comments = feedback.comments.filter((c) => c.trusted && c.createdAt > since && c.body.trim()
+  const comments = feedback.comments.filter((c) => c.trusted && c.createdAt >= since && c.body.trim()
     && (c.kind === "inline" || (c.kind === "review" ? c.state === "CHANGES_REQUESTED" || !c.bot : !c.bot)));
   return failed.length || comments.length ? { failed, comments } : null;
 }
 
 const where = (c: PullRequestComment) => c.kind === "inline" ? ` on ${c.path}${c.line ? `:${c.line}` : ""}` : c.kind === "review" && c.state === "CHANGES_REQUESTED" ? " (requested changes)" : "";
 
+/**
+ * Every failing check and comment gets its line first; job logs share what room is left, so long logs can't push
+ * feedback out of the prompt (the round counts as addressing all of it, and it predates the next push).
+ */
 export function feedbackPrompt(pr: PullRequestState, found: NonNullable<ReturnType<typeof feedbackToAddress>>, logs: Map<string, string>) {
-  const parts = [`Pull request #${pr.number} (${pr.url}) got feedback on the pushed revision ${pr.commit}. Address every point below, then verify again. If a comment is wrong or out of scope, say so in your report instead of changing the code.`];
+  const header = `Pull request #${pr.number} (${pr.url}) got feedback on the pushed revision ${pr.commit}. Address every point below, then verify again. If a comment is wrong or out of scope, say so in your report instead of changing the code.`;
+  const perComment = Math.min(3_000, Math.floor(MAX_FEEDBACK / 2 / Math.max(1, found.comments.length)));
+  const comments = found.comments.map((c) => `- ${c.author}${where(c)}: ${clip(c.body.trim(), perComment)}`);
+  const checkLine = (c: (typeof found.failed)[number]) => `- ${c.name} (${c.conclusion})${c.url ? `: ${c.url}` : ""}`;
+  const fixed = [header, ...found.failed.map(checkLine), ...comments].join("\n\n").length + 100;
+  const withLogs = found.failed.filter((c) => logs.has(c.name)).length;
+  const perLog = withLogs ? Math.min(MAX_LOG, Math.floor(Math.max(0, MAX_FEEDBACK - fixed) / withLogs) - 60) : 0;
+  const parts = [header];
   if (found.failed.length) {
     parts.push("## Failing checks", ...found.failed.map((c) => {
       const log = logs.get(c.name);
-      return `- ${c.name} (${c.conclusion})${c.url ? `: ${c.url}` : ""}${log ? `\n\nEnd of the failed steps' log:\n\`\`\`\n${log.slice(-MAX_LOG)}\n\`\`\`` : ""}`;
+      return `${checkLine(c)}${log && perLog > 200 ? `\n\nEnd of the failed steps' log:\n\`\`\`\n${log.slice(-perLog)}\n\`\`\`` : ""}`;
     }));
   }
-  if (found.comments.length) {
-    parts.push("## Review comments", ...found.comments.map((c) => `- ${c.author}${where(c)}: ${clip(c.body.trim(), 3_000)}`));
-  }
+  if (comments.length) parts.push("## Review comments", ...comments);
   return clip(parts.join("\n\n"), MAX_FEEDBACK);
 }
 
