@@ -30,18 +30,24 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return r.stdout;
 }
 
-/** The remote a run is published to: `origin` when present, otherwise the only remote. Its fetch URL names the repository; git pushes to its push URL. */
+/**
+ * The remote a run is published to: `origin` when present, otherwise the only remote. The repository is named by
+ * where git pushes (its configured push URL, else its URL), so a fork set as the push URL gets the pull request.
+ */
 export async function publishRemote(repo: string): Promise<{ name: string; url: string }> {
   const names = (await git(repo, "remote")).split("\n").filter(Boolean);
   const name = names.includes("origin") ? "origin" : names.length === 1 ? names[0]! : null;
   if (!name) throw new WorkspaceError(names.length ? "The project has several remotes and none is named origin. Name its GitHub remote origin to publish." : "The project has no git remote. Add its GitHub repository as origin to publish.");
-  return { name, url: await git(repo, "remote", "get-url", name) };
+  const configured = async (key: string) => (await gitTry(repo, "config", "--get-all", `remote.${name}.${key}`)).stdout.split("\n").filter(Boolean);
+  const urls = (await configured("pushurl")).length ? await configured("pushurl") : await configured("url");
+  if (urls.length !== 1) throw new WorkspaceError(`Remote ${name} has ${urls.length ? "several push URLs" : "no URL"}. Give it one GitHub URL to publish.`);
+  return { name, url: urls[0]! };
 }
 
-/** Pushes exactly `commit` to `branch` on `remote`, never forcing: commits the run doesn't have are not overwritten. */
+/** Pushes exactly `commit` to `branch` on `remote` and nothing else (no tags, whatever `push.followTags` says), never forcing. */
 export async function pushCommit(repo: string, remote: string, commit: string, branch: string) {
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(commit)) throw new WorkspaceError("Only a full accepted revision can be published");
-  const proc = Bun.spawn(["git", "push", "--porcelain", "--", remote, `${commit}:refs/heads/${branch}`], {
+  const proc = Bun.spawn(["git", "push", "--porcelain", "--no-follow-tags", "--", remote, `${commit}:refs/heads/${branch}`], {
     cwd: repo, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
   });
   const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);

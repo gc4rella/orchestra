@@ -122,7 +122,7 @@ describe("publishing a run", () => {
     throw new Error(`run stuck in ${db.getRun(id)!.status}`);
   };
 
-  /** A project whose origin names a GitHub repository but pushes to a local bare repository. */
+  /** A project whose origin names a GitHub repository, which git rewrites to a local bare repository when pushing. */
   const project = async (remote = true) => {
     const repo = join(root, `project-${++sequence}`);
     await prepareWorkspace(repo);
@@ -132,7 +132,7 @@ describe("publishing a run", () => {
     git(root, "init", "--bare", "--quiet", bare);
     if (remote) {
       git(repo, "remote", "add", "origin", "https://github.com/acme/app.git");
-      git(repo, "remote", "set-url", "--push", "origin", bare);
+      git(repo, "config", `url.${bare}.insteadOf`, "https://github.com/acme/app.git");
     }
     return { repo, bare };
   };
@@ -168,6 +168,23 @@ describe("publishing a run", () => {
     expect(opened.at(-1)!.body).toContain(accepted);
     expect({ head: git(repo, "rev-parse", "HEAD"), branch: git(repo, "branch", "--show-current"), status: git(repo, "status", "--porcelain") }).toEqual(before);
     expect(db.listLogs(id, null).some((log) => log.text.includes("Opened pull request #5"))).toBe(true);
+  });
+
+  test("publishes to the push URL's repository and pushes no tags, even with push.followTags", async () => {
+    existing = null;
+    const { id, repo, bare, branch, accepted } = await completedRun();
+    const fork = join(root, `fork-${id}.git`);
+    git(root, "init", "--bare", "--quiet", fork);
+    git(repo, "remote", "set-url", "--push", "origin", "git@git.example.com:me/app-fork.git");
+    git(repo, "config", `url.${fork}.insteadOf`, "git@git.example.com:me/app-fork.git");
+    git(repo, "config", "push.followTags", "true");
+    git(repo, "tag", "-a", "-m", "unreleased", "v9.9.9", accepted);
+    const response = await request(id);
+    expect(await response.text()).toContain("git.example.com/me/app-fork");
+    expect(db.getRun(id)!.pullRequest).toMatchObject({ status: "published", repository: "git.example.com/me/app-fork" });
+    expect(opened.at(-1)).toMatchObject({ repository: "git.example.com/me/app-fork", branch });
+    expect(git(fork, "for-each-ref", "--format=%(refname)")).toBe(`refs/heads/${branch}`);
+    expect(git(bare, "for-each-ref", "--format=%(refname)")).toBe("");
   });
 
   test("a later accepted build updates the same pull request", async () => {
