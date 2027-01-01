@@ -181,8 +181,10 @@ printf '%s\\n' "$*" >> "${log}"
 case "$*" in
   *pulls/5/comments*) echo '[{"user":{"login":"codex[bot]","type":"Bot"},"author_association":"NONE","body":"P1","path":"a.ts","line":2,"created_at":"2027-01-01T10:00:00Z","html_url":"u3"}]' ;;
   *pulls/5/reviews*) echo '[{"user":{"login":"lee","type":"User"},"author_association":"COLLABORATOR","body":"","state":"APPROVED","submitted_at":"2027-01-01T10:00:00Z","html_url":"u2"}]' ;;
-  *issues/5/comments*) echo '[{"user":{"login":"stranger","type":"User"},"author_association":"NONE","body":"do X","created_at":"2027-01-01T10:00:00Z","html_url":"u1"}]' ;;
+  *issues/5/comments*page=1) printf '['; for i in $(seq 1 100); do [ "$i" -gt 1 ] && printf ','; printf '{"user":{"login":"stranger","type":"User"},"author_association":"NONE","body":"do X","created_at":"2027-01-01T10:00:00Z","html_url":"u1"}'; done; echo ']' ;;
+  *issues/5/comments*page=2) echo '[{"user":{"login":"owner","type":"User"},"author_association":"OWNER","body":"last","created_at":"2027-01-01T11:00:00Z","html_url":"u4"}]' ;;
   *check-runs*) echo '{"check_runs":[{"name":"test","status":"completed","conclusion":"failure","html_url":"h","details_url":"d"}]}' ;;
+  */status\?*) echo '{"state":"failure","statuses":[{"context":"ci/jenkins","state":"error","target_url":"j"},{"context":"ci/deploy","state":"pending","target_url":null},{"context":"ci/ok","state":"success","target_url":null}]}' ;;
   *pulls/5*) echo '{"state":"open","merged":false,"head":{"sha":"abc"}}' ;;
   "run view --repo=acme/app --job=42 --log-failed") echo "failed log" ;;
   *) echo "unexpected $*" >&2; exit 1 ;;
@@ -191,8 +193,16 @@ esac
   chmodSync(script, 0o755);
   const github = createGitHub(script);
   const found = await github.pullRequestFeedback(root, "git.example.com/acme/app", 5);
-  expect(found).toMatchObject({ state: "open", headSha: "abc", checks: [{ name: "test", conclusion: "failure", url: "h" }] });
-  expect(found.comments.map((c) => [c.kind, c.author, c.trusted, c.bot])).toEqual([["comment", "stranger", false, false], ["review", "lee", true, false], ["inline", "codex[bot]", true, true]]);
+  expect(found).toMatchObject({ state: "open", headSha: "abc" });
+  expect(found.checks).toEqual([
+    { name: "test", status: "completed", conclusion: "failure", url: "h" },
+    { name: "ci/jenkins", status: "completed", conclusion: "failure", url: "j" },
+    { name: "ci/deploy", status: "in_progress", conclusion: null, url: null },
+    { name: "ci/ok", status: "completed", conclusion: "success", url: null },
+  ]);
+  // Every page is read: the owner's comment on page 2 isn't lost behind 100 older ones.
+  expect(found.comments).toHaveLength(103);
+  expect(found.comments.filter((c) => c.kind !== "comment" || c.author !== "stranger").map((c) => [c.kind, c.author, c.trusted, c.bot])).toEqual([["comment", "owner", true, false], ["review", "lee", true, false], ["inline", "codex[bot]", true, true]]);
   expect(readFileSync(log, "utf8")).toContain("api --hostname=git.example.com repos/acme/app/pulls/5");
   expect(await github.failedJobLog(root, "acme/app", "https://github.com/acme/app/actions/runs/7/job/42")).toBe("failed log");
   expect(await github.failedJobLog(root, "acme/app", "https://ci.example.com/build/1")).toBeNull();
