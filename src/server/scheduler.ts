@@ -48,6 +48,8 @@ function validateTimeouts(timeouts: Run["timeouts"]) {
 
 /** Work → verify → review passes per task attempt; the task fails when the last one still has problems. */
 export const MAX_ITERATIONS = 3;
+/** Cap on a run's accumulated guidance (revisions, notes, pull request feedback); every agent prompt carries it. */
+export const MAX_GUIDANCE = 20_000;
 /** Automatic re-plans after failed tasks in an autonomous run. */
 export const MAX_RECOVERIES = 2;
 /** Verification rounds whose fix tasks run; after that the director only reports what is still open. */
@@ -731,7 +733,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
   /** Guidance accumulates for the whole run; every later agent call receives all of it (see `metered`). */
   function appendGuidance(run: Run, text: string | undefined) {
     const guidance = [run.guidance, text].filter(Boolean).join("\n\n");
-    if (guidance.length > 20_000) throw new ConflictError("Accumulated guidance exceeds 20000 characters");
+    if (guidance.length > MAX_GUIDANCE) throw new ConflictError(`Accumulated guidance exceeds ${MAX_GUIDANCE} characters`);
     return guidance;
   }
 

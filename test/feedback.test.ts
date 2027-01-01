@@ -120,6 +120,33 @@ describe("following a pull request", () => {
     expect(theirs.revised).toEqual([]);
   });
 
+  test("leaves the run alone when it changed while GitHub was read, and stops when its guidance is full", async () => {
+    const id = completedRun();
+    const revised: string[] = [];
+    const github = {
+      // The user revises the run while the checks are being read.
+      pullRequestFeedback: async () => { db.updateRun(id, { status: "planning" }); return feedback({ comments: [note({})] }); },
+      failedJobLog: async () => null,
+    } as unknown as GitHub;
+    const scheduler = { revise: (runId: string, text: string) => { revised.push(text); return db.getRun(runId)!; }, setPullRequest: (runId: string, pullRequest: PullRequestState) => db.updateRun(runId, { pullRequest }) };
+    await createFeedback({ db, scheduler, github }).follow(id);
+    expect(revised).toEqual([]);
+    expect(db.getRun(id)!.pullRequest!.feedbackRounds).toBe(0);
+
+    const full = completedRun();
+    db.updateRun(full, { guidance: "g".repeat(19_000) });
+    const { revised: none, feedback: follow } = stub(feedback({ comments: [note({})] }));
+    await follow.follow(full);
+    expect(none).toEqual([]);
+    expect(db.getRun(full)!.pullRequest).toMatchObject({ feedbackRounds: 0, lastFeedback: expect.stringContaining("guidance is full") });
+
+    const roomy = completedRun();
+    const big = stub(feedback({ comments: Array.from({ length: 5 }, (_, i) => note({ body: `Point ${i} ${"z".repeat(3_000)}` })) }));
+    await big.feedback.follow(roomy);
+    // Each round leaves room for the others under the run's guidance cap.
+    expect(big.revised[0]!.text.length).toBeLessThanOrEqual(Math.floor(20_000 / MAX_FEEDBACK_ROUNDS));
+  });
+
   test("a run without automatic publishing isn't followed", async () => {
     const id = completedRun();
     db.updateRun(id, { autoPublish: false });
