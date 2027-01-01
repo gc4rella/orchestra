@@ -2,10 +2,12 @@ import type { IntakeStatus, IssueIntake, RunIssue } from "../shared/types.ts";
 import type { Db } from "./db.ts";
 import { clip } from "./director.ts";
 import { fetchBranch, publishRemote, WorkspaceError } from "./git.ts";
-import { parseRemoteRepository, type GitHub, type GitHubIssue } from "./github.ts";
+import { ISSUE_PAGE, parseRemoteRepository, type GitHub, type GitHubIssue } from "./github.ts";
 import type { Scheduler } from "./scheduler.ts";
 
 export const INTAKE_INTERVAL_MS = 5 * 60_000;
+/** Pages of 100 issues read per poll, so a long backlog of taken issues is bounded too. */
+const MAX_PAGES = 20;
 /** Runs that still hold the project's intake slot: one issue at a time per project, so runs don't race on the same base. */
 const ACTIVE = new Set(["planning", "running", "pausing", "awaiting_approval"]);
 
@@ -30,27 +32,48 @@ export function createIntake({ db, scheduler, github, intervalMs = INTAKE_INTERV
   const inflight = new Map<string, Promise<void>>();
   let timer: ReturnType<typeof setInterval> | null = null;
 
+  /** The intake as saved now: a change made while a poll awaited GitHub wins over the settings it started with. */
+  const unchanged = (workdir: string, intake: IssueIntake) => {
+    const current = db.getIssueIntake(workdir);
+    return !!current?.enabled && current.label === intake.label && current.teamId === intake.teamId;
+  };
+
   async function take(workdir: string, intake: IssueIntake) {
     if (db.listRuns().some((r) => r.workdir === workdir && r.issue && ACTIVE.has(r.status))) return;
     const remote = await publishRemote(workdir);
     const repository = parseRemoteRepository(remote.url);
     if (!repository) throw new WorkspaceError(`Remote ${remote.name} is not a GitHub repository URL`);
-    const issues: GitHubIssue[] = await github.listIssues(workdir, repository, intake.label);
-    for (const found of issues) {
-      const issue: RunIssue = { repository, number: found.number, title: clip(found.title, 200), url: found.url };
-      if (!db.claimIntakeIssue(workdir, issue)) continue;
-      try {
-        const baseCommit = await fetchBranch(workdir, remote.name, await github.defaultBranch(workdir, repository));
-        const run = await scheduler.startRun({
-          teamId: intake.teamId, prompt: issuePrompt(issue, found.body), workdir, autonomous: true, autoPublish: true,
-          checkCommand: intake.checkCommand, limits: intake.limits, issue, baseCommit,
-        });
-        db.settleIntakeIssue(workdir, repository, issue.number, { runId: run.id });
-      } catch (e) {
-        db.settleIntakeIssue(workdir, repository, issue.number, { error: (e as Error).message });
-        throw e;
+    // Page past issues taken before, which stay open while their pull requests wait for review.
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const issues: GitHubIssue[] = await github.listIssues(workdir, repository, intake.label, page);
+      for (const found of issues) {
+        const issue: RunIssue = { repository, number: found.number, title: clip(found.title, 200), url: found.url };
+        if (!db.claimIntakeIssue(workdir, issue)) continue;
+        let baseCommit: string;
+        try {
+          baseCommit = await fetchBranch(workdir, remote.name, await github.defaultBranch(workdir, repository));
+        } catch (e) {
+          db.releaseIntakeIssue(workdir, repository, issue.number); // nothing started: take it again on the next poll
+          throw e;
+        }
+        const latest = db.getIssueIntake(workdir);
+        if (!latest || !unchanged(workdir, intake)) {
+          db.releaseIntakeIssue(workdir, repository, issue.number);
+          return;
+        }
+        try {
+          const run = await scheduler.startRun({
+            teamId: latest.teamId, prompt: issuePrompt(issue, found.body), workdir, autonomous: true, autoPublish: true,
+            checkCommand: latest.checkCommand, limits: latest.limits, issue, baseCommit,
+          });
+          db.settleIntakeIssue(workdir, repository, issue.number, { runId: run.id });
+        } catch (e) {
+          db.settleIntakeIssue(workdir, repository, issue.number, { error: (e as Error).message });
+          throw e;
+        }
+        return;
       }
-      return;
+      if (issues.length < ISSUE_PAGE) return;
     }
   }
 

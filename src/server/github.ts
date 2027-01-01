@@ -37,6 +37,7 @@ export function parseRemoteRepository(url: string): string | null {
 }
 
 export type PullRequestRef = { number: number; url: string };
+export const ISSUE_PAGE = 100;
 export type GitHubIssue = { number: number; title: string; body: string; url: string };
 
 function pullRequestFrom(url: string): PullRequestRef {
@@ -75,14 +76,21 @@ export function createGitHub(gh = "gh") {
     return { ...pullRequestFrom(r.stdout.split("\n").at(-1) ?? ""), created: true };
   }
 
-  /** Open issues carrying `label`, oldest first. Pull requests are not issues here. */
-  async function listIssues(cwd: string, repository: string, label: string): Promise<GitHubIssue[]> {
-    const r = await run(cwd, ["issue", "list", `--repo=${repository}`, `--label=${label}`, "--state", "open", "--json", "number,title,body,url", "--limit", "100"]);
-    if (r.code !== 0) throw failure(`The GitHub CLI couldn't list issues on ${repository}`, r);
-    return (JSON.parse(r.stdout || "[]") as GitHubIssue[])
-      .filter((i) => Number.isInteger(i.number) && i.number > 0 && typeof i.url === "string")
-      .map((i) => ({ number: i.number, title: String(i.title ?? ""), body: String(i.body ?? ""), url: i.url }))
-      .sort((a, b) => a.number - b.number);
+  /** `gh api` for `owner/name` or `host/owner/name`. */
+  async function rest<T>(cwd: string, repository: string, path: string): Promise<T> {
+    const parts = repository.split("/");
+    const [host, slug] = parts.length === 3 ? [parts[0]!, `${parts[1]}/${parts[2]}`] : [null, repository];
+    const r = await run(cwd, ["api", ...(host ? [`--hostname=${host}`] : []), `repos/${slug}/${path}`]);
+    if (r.code !== 0) throw failure(`The GitHub CLI couldn't read ${path.split("?")[0]} on ${repository}`, r);
+    return JSON.parse(r.stdout) as T;
+  }
+
+  /** One page (from 1) of open issues carrying `label`, oldest first. Pull requests are left out. */
+  async function listIssues(cwd: string, repository: string, label: string, page = 1): Promise<GitHubIssue[]> {
+    const query = new URLSearchParams({ labels: label, state: "open", sort: "created", direction: "asc", per_page: String(ISSUE_PAGE), page: String(page) });
+    const items = await rest<{ number: number; title: string | null; body: string | null; html_url: string; pull_request?: unknown }[]>(cwd, repository, `issues?${query}`);
+    return items.filter((i) => !i.pull_request && Number.isInteger(i.number) && i.number > 0 && typeof i.html_url === "string")
+      .map((i) => ({ number: i.number, title: String(i.title ?? ""), body: String(i.body ?? ""), url: i.html_url }));
   }
 
   return { defaultBranch, findPullRequest, openPullRequest, listIssues };

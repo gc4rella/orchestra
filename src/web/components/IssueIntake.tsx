@@ -54,14 +54,16 @@ export function IssueIntakeEditor({ workdir, team, checkCommand, limits }: { wor
       The run opens a pull request that closes the issue when merged. Only people with triage access can label issues, so labeling is the approval to work on one; its text becomes the brief that agents follow unsandboxed.
       Uses the team, check command and run budget chosen on this page{team ? ` (${team.name})` : ""}. Needs the GitHub CLI (<code>gh</code>) signed in.
     </p>
-    <form className="merge-readiness-form" onSubmit={(e) => { e.preventDefault(); save(true); }}>
+    {/* Not a form: this sits inside the new-run form, and a nested submit would start a run. */}
+    <div className="merge-readiness-form">
       <label>Issue label
-        <input className="mono" maxLength={50} value={label} disabled={busy || !status} onChange={(e) => setLabel(e.target.value.replace(/[\r\n,]/g, ""))} />
+        <input className="mono" maxLength={50} value={label} disabled={busy || !status} onChange={(e) => setLabel(e.target.value.replace(/[\r\n,]/g, ""))}
+          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); save(true); } }} />
       </label>
-      <Button variant="small" type="submit" disabled={busy || !status || !label.trim()}>{on ? "Save" : "Turn on"}</Button>
+      <Button variant="small" type="button" disabled={busy || !status || !label.trim()} onClick={() => save(true)}>{on ? "Save" : "Turn on"}</Button>
       {on && <Button variant="small" type="button" disabled={busy} onClick={() => void call("/api/projects/intake/poll", { workdir })}>Check now</Button>}
       {on && <Button variant="small" type="button" disabled={busy} onClick={() => save(false)}>Turn off</Button>}
-    </form>
+    </div>
     {error && <Notice>{error}</Notice>}
     {status?.error && <p className="field-error" role="alert">Last check failed: {status.error}</p>}
     {status?.lastPolledAt && !status.error && <p className="hint" role="status">Last checked {new Date(status.lastPolledAt).toLocaleTimeString()}.</p>}

@@ -6,7 +6,7 @@ import { DIRECTOR_ROLE } from "../src/shared/types.ts";
 import type { IntakeStatus, IssueIntake, Plan, Run } from "../src/shared/types.ts";
 import { openDb } from "../src/server/db.ts";
 import { commitAll, prepareWorkspace } from "../src/server/git.ts";
-import type { GitHub, GitHubIssue } from "../src/server/github.ts";
+import { ISSUE_PAGE, type GitHub, type GitHubIssue } from "../src/server/github.ts";
 import { startServer } from "../src/server/http.ts";
 import { createIntake, issuePrompt } from "../src/server/intake.ts";
 import type { RunAgent } from "../src/server/runtimes.ts";
@@ -57,7 +57,10 @@ function fakeGitHub(issues: GitHubIssue[]) {
   const labels: string[] = [];
   const github: GitHub = {
     defaultBranch: async () => "main",
-    listIssues: async (_cwd, _repository, label) => { labels.push(label); return [...issues].sort((a, b) => a.number - b.number); },
+    listIssues: async (_cwd, _repository, label, page = 1) => {
+      labels.push(label);
+      return [...issues].sort((a, b) => a.number - b.number).slice((page - 1) * ISSUE_PAGE, page * ISSUE_PAGE);
+    },
     findPullRequest: async () => null,
     openPullRequest: async (_cwd, input) => { opened.push(input); return { number: 10, url: "https://github.com/acme/app/pull/10", created: true }; },
   };
@@ -120,6 +123,39 @@ describe("issue intake", () => {
     db.releaseIntakeIssue(repo, repository, 4);
     await intake.poll(repo);
     expect(attempts).toBe(2);
+  });
+
+  test("pages past issues it has already taken", async () => {
+    const { repo, repository } = await project();
+    const { github } = fakeGitHub(Array.from({ length: ISSUE_PAGE + 1 }, (_, i) => issue(i + 1)));
+    for (let n = 1; n <= ISSUE_PAGE; n++) db.claimIntakeIssue(repo, { repository, number: n, title: "", url: "" });
+    const started: number[] = [];
+    const intake = createIntake({ db, github, scheduler: { startRun: async (input) => { started.push(input.issue!.number); throw new Error("stop here"); } } });
+    db.setIssueIntake(repo, intakeFor());
+    await intake.poll(repo);
+    expect(started).toEqual([ISSUE_PAGE + 1]);
+  });
+
+  test("turning intake off while a poll waits on GitHub starts nothing and frees the issue", async () => {
+    const { repo, repository } = await project();
+    const { github } = fakeGitHub([issue(2)]);
+    github.defaultBranch = async () => { db.setIssueIntake(repo, { ...intakeFor(), enabled: false }); return "main"; };
+    const intake = createIntake({ db, github, scheduler: { startRun: async () => { throw new Error("must not start"); } } });
+    db.setIssueIntake(repo, intakeFor());
+    await intake.poll(repo);
+    expect(intake.status(repo)).toMatchObject({ error: null, issues: [] });
+    expect(db.claimIntakeIssue(repo, { repository, number: 2, title: "", url: "" })).toBe(true);
+  });
+
+  test("a failed fetch frees the issue for the next poll", async () => {
+    const { repo } = await project();
+    const { github } = fakeGitHub([issue(8)]);
+    github.defaultBranch = async () => "no-such-branch";
+    const intake = createIntake({ db, github, scheduler: { startRun: async () => { throw new Error("must not start"); } } });
+    db.setIssueIntake(repo, intakeFor());
+    await intake.poll(repo);
+    expect(intake.status(repo).error).toContain("no-such-branch");
+    expect(intake.status(repo).issues).toEqual([]);
   });
 
   test("does nothing while turned off, and explains a project without a GitHub remote", async () => {
