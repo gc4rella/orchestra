@@ -36,6 +36,7 @@ Before you finish a change, `bun test` and `bun run typecheck` must both pass.
 | `src/server/delivery.ts` | Requirement versions/freshness, profile policy, strategy recommendations and task resource/path overlap |
 | `src/server/artifacts.ts` | Bounded evidence-file capture from disposable worktrees |
 | `src/server/secrets.ts` | Secret validation, local encryption and bounded private preview credential reports |
+| `src/server/github.ts` | Pull requests through the user's signed-in GitHub CLI (`gh`): default branch, find/open/update the run's pull request, GitHub remote URL parsing |
 | `src/server/git.ts` | Workspace rules (`inspectWorkspace` decides, `prepareWorkspace` acts), worktrees, commits, candidate publication, input fingerprints and diffs |
 | `src/server/scheduler.ts` | Plan → approve → DAG execution → checked integration candidates → detached acceptance; recovery, checkpoints, budgets and live controls |
 | `scripts/benchmark.ts` | Versioned pinned-source comparisons, explicit paid/native opt-ins, fixed acceptance and retained JSON/CSV results |
@@ -52,6 +53,7 @@ Before you finish a change, `bun test` and `bun run typecheck` must both pass.
 - Task branches are `orchestra/<runId>-<taskKey>`. They are siblings of the integration branch, never nested under it, because git refs can't be both a file and a directory.
 - The task key `integration` is reserved: it would collide with the accepted integration worktree. `validatePlan` must reject it before task paths are created.
 - Orchestra never checks out, resets or merges into the user's branch.
+- Publishing (`publishRun`) pushes only the run's exact accepted commit to `orchestra/<runId>` on the project's remote, never with force: commits on the remote branch the run doesn't have are reported, not overwritten. It then opens or updates that branch's one pull request with `gh`. Values that reach `gh` argv use `--flag=value`; the HTTP base branch is validated as a plain branch name.
 - Git's worktree commands (`worktree add/remove/prune`, `branch -D`) are not safe to run concurrently on one repository; candidates all share the basename `integration`. `git.ts` runs them one at a time per repository (`withWorktreeLock`). New worktree helpers must go through it.
 
 **Orchestra commits, agents don't**

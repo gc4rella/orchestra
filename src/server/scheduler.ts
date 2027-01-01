@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join, sep } from "node:path";
-import type { Agent, LogKind, Plan, Run, ServerEvent, Task, RateLimitPolicy, QuotaWindow, CheckEvidence, Evidence, DeliveryPolicy, AgentEvent, Handoff, MergeCheck, CapacityLimit, CapacityProposal, CapacityTransfer, DirectorChatTurn, AuditInput, AuditRecord } from "../shared/types.ts";
+import type { Agent, LogKind, Plan, PullRequestState, Run, ServerEvent, Task, RateLimitPolicy, QuotaWindow, CheckEvidence, Evidence, DeliveryPolicy, AgentEvent, Handoff, MergeCheck, CapacityLimit, CapacityProposal, CapacityTransfer, DirectorChatTurn, AuditInput, AuditRecord } from "../shared/types.ts";
 import { DEFAULT_RUN_LIMITS, DEFAULT_RUN_TIMEOUTS, RUN_TIMEOUT_BOUNDS } from "../shared/types.ts";
 import { runCheck as runProjectCheck } from "./checks.ts";
 import type { Db, RunPatch, TaskPatch } from "./db.ts";
@@ -13,8 +13,9 @@ import type { SecretInput } from "./secrets.ts";
 import {
   abortMerge, addWorktree, assertWorktreeRevision, commitAll, concludeMerge, deleteBranch, diffText, headCommit, mergeBase, mergeBranch, openDetachedWorktree, openWorktree,
   prepareWorkspace, pruneRun, publishCandidate, removeWorktree, diffFiles, taskMergeCommit, fingerprintInputs, describeInputs,
-  currentBranch, localBranchCommit, previewMerge, branchExists,
+  currentBranch, localBranchCommit, previewMerge, branchExists, publishRemote, pushCommit, WorkspaceError,
 } from "./git.ts";
+import { createGitHub, parseRemoteRepository, PublishError, type GitHub } from "./github.ts";
 import { invokeRequirementReviews, invokeReview } from "./review.ts";
 import { preferredTransport, readQuota, type InvocationControl, type RunAgent } from "./runtimes.ts";
 import { rateLimitRetryAt } from "./rate-limits.ts";
@@ -70,11 +71,12 @@ type Options = {
   getQuota?: typeof readQuota;
   quotaPollMs?: number;
   scheduleRateLimitRetry?: typeof setTimeout;
+  github?: GitHub;
 };
 
 export type Scheduler = ReturnType<typeof createScheduler>;
 
-export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publish, worktreeRoot, now = Date.now, getQuota = readQuota, quotaPollMs = 60_000, scheduleRateLimitRetry = setTimeout }: Options) {
+export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publish, worktreeRoot, now = Date.now, getQuota = readQuota, quotaPollMs = 60_000, scheduleRateLimitRetry = setTimeout, github = createGitHub() }: Options) {
   const previews = createPreviews({ getRun: db.getRun, worktreeRoot, publish: (runId, event) => {
     const run = db.getRun(runId);
     if (event.type === "preview" && event.preview.status === "ready" && run && !run.firstRunnable) {
@@ -94,6 +96,8 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
   const retired = new Set<Promise<unknown>>();
   const chatReplies = new Set<Promise<void>>();
   const chatControllers = new Map<string, AbortController>();
+  /** Runs whose accepted build is being pushed and turned into a pull request. */
+  const publishing = new Map<string, Promise<Run>>();
   const rateLimitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const deadlines = new Map<string, ReturnType<typeof setTimeout>>();
   const controls = new Map<string, { runId: string; taskId: string | null; agentId: string; control: InvocationControl }>();
@@ -698,7 +702,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     }
   }
 
-  async function startRun(input: { teamId: string; prompt: string; workdir: string; delivery?: DeliveryPolicy; preview?: Run["preview"]; autonomous?: boolean; continuous?: boolean; autoContinueOnRateLimit?: boolean; rateLimitPolicy?: RateLimitPolicy | null; checkCommand?: string; limits?: Run["limits"]; timeouts?: Run["timeouts"] }): Promise<Run> {
+  async function startRun(input: { teamId: string; prompt: string; workdir: string; delivery?: DeliveryPolicy; preview?: Run["preview"]; autonomous?: boolean; continuous?: boolean; autoContinueOnRateLimit?: boolean; rateLimitPolicy?: RateLimitPolicy | null; checkCommand?: string; limits?: Run["limits"]; timeouts?: Run["timeouts"]; autoPublish?: boolean }): Promise<Run> {
     if (input.continuous && !input.autonomous) throw new ConflictError("Continuous improvement requires autonomous execution");
     const timeouts = validateTimeouts(input.timeouts ?? DEFAULT_RUN_TIMEOUTS);
     const delivery = input.delivery ?? db.getDeliveryPolicy(input.workdir);
@@ -714,7 +718,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     await addWorktree(input.workdir, integrationPath(id), branch, baseCommit);
     const configuration = await configurationFingerprint([director, ...team.memberIds.filter((member) => member !== director.id).flatMap((member) => db.getAgent(member) ?? [])], input.workdir);
     const run = db.createRun({
-      id, prompt: input.prompt, workdir: input.workdir, delivery, preview: input.preview, teamId: team.id, directorAgentId: director.id, baseCommit, branch, warning, autonomous: input.autonomous, continuous: input.continuous, autoContinueOnRateLimit: input.autoContinueOnRateLimit, rateLimitPolicy: input.rateLimitPolicy === undefined ? db.getRateLimitPolicy(input.workdir) : input.rateLimitPolicy, checkCommand: input.checkCommand, limits: input.limits === undefined ? DEFAULT_RUN_LIMITS : input.limits, timeouts,
+      id, prompt: input.prompt, workdir: input.workdir, delivery, preview: input.preview, teamId: team.id, directorAgentId: director.id, baseCommit, branch, warning, autonomous: input.autonomous, continuous: input.continuous, autoContinueOnRateLimit: input.autoContinueOnRateLimit, rateLimitPolicy: input.rateLimitPolicy === undefined ? db.getRateLimitPolicy(input.workdir) : input.rateLimitPolicy, checkCommand: input.checkCommand, limits: input.limits === undefined ? DEFAULT_RUN_LIMITS : input.limits, timeouts, autoPublish: input.autoPublish,
     });
     setRun(run.id, { status: "planning", configuration });
     void previews.refresh(run.id);
@@ -882,6 +886,8 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     cleanups.set(runId, Promise.all([removeWorktree(run.workdir, integrationPath(runId)), removeWorktree(run.workdir, join(worktreeRoot, runId, ".acceptance", "integration")), rm(join(worktreeRoot, runId, ".dependencies"), { recursive: true, force: true }), ...kept])
       .catch((e) => logger(runId, null)("error", `Worktree cleanup failed: ${errorText(e)}`))
       .finally(() => cleanups.delete(runId)));
+    // After any publication still in flight for an earlier cycle. A failure is recorded on the run; the build stays accepted.
+    if (run.autoPublish) void (publishing.get(runId) ?? Promise.resolve()).catch(() => {}).then(() => publishRun(runId)).catch(() => {});
     return run;
   }
 
@@ -1558,6 +1564,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
   async function deleteRun(runId: string, opts: { deleteBranch: boolean }) {
     const run = mustRun(runId);
     if (chatControllers.has(runId)) throw new ConflictError("Wait for the Director's reply before deleting this run");
+    if (publishing.has(runId)) throw new ConflictError("Wait for the pull request to finish publishing before deleting this run");
     if (["planning", "running", "pausing"].includes(run.status) || [...inflight.values()].some((v) => v.runId === runId)) {
       throw new ConflictError("Pause or cancel the run before deleting it");
     }
@@ -1652,7 +1659,43 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     return result;
   }
 
-  return { startRun, revise, addGuidance, directorChat, sendDirectorChat, deleteRun, editPlan, approve, retry, cancel, pause, resume, capacityProposal, transferCapacity, waitForCleanup, getPreview, configurePreview, listSecrets, revealSecret, saveSecret, deleteSecret, checkMerge, evidenceArtifact, shutdownPreviews: previews.shutdown };
+  /**
+   * Pushes the accepted revision to the run branch on the project's GitHub remote and opens its pull request, or
+   * updates the open one after a later accepted cycle. Only the exact accepted commit is pushed, never forced.
+   */
+  function publishRun(runId: string, options: { base?: string; draft?: boolean } = {}): Promise<Run> {
+    const run = mustRun(runId);
+    if (run.status !== "completed" || !run.acceptedCommit) throw new ConflictError("Complete the run before opening a pull request for its accepted build");
+    if (publishing.has(runId)) throw new ConflictError("This run's pull request is already being published");
+    const commit = run.acceptedCommit;
+    const previous = run.pullRequest;
+    const state = (patch: Partial<PullRequestState>): PullRequestState => ({
+      repository: previous?.repository ?? null, number: previous?.number ?? null, url: previous?.url ?? null, base: previous?.base ?? null, commit: previous?.commit ?? null,
+      status: "publishing", error: null, ...patch, updatedAt: now(),
+    });
+    setRun(runId, { pullRequest: state({}) });
+    const log = logger(runId, null);
+    const work = (async () => {
+      if (await localBranchCommit(run.workdir, run.branch) !== commit) throw new ConflictError("The run branch changed after acceptance. Review the revision before publishing.");
+      const remote = await publishRemote(run.workdir);
+      const repository = parseRemoteRepository(remote.url);
+      if (!repository) throw new WorkspaceError(`Remote ${remote.name} is not a GitHub repository URL`);
+      const base = options.base ?? (previous?.repository === repository ? previous.base : null) ?? await github.defaultBranch(run.workdir, repository);
+      if (base === run.branch) throw new ConflictError("Choose the branch the pull request merges into, rather than the run branch");
+      await pushCommit(run.workdir, remote.name, commit, run.branch);
+      const pr = await github.openPullRequest(run.workdir, { repository, branch: run.branch, base, title: pullRequestTitle(run.prompt), body: pullRequestBody(mustRun(runId), db.listEvidence(runId), commit), draft: options.draft ?? false });
+      log("system", `${pr.created ? "Opened" : "Updated"} pull request #${pr.number} into ${base}: ${pr.url}`);
+      return setRun(runId, { pullRequest: state({ status: "published", repository, number: pr.number, url: pr.url, base, commit }) });
+    })().catch((e) => {
+      log("error", `Publishing the pull request failed: ${errorText(e)}`);
+      if (db.getRun(runId)) setRun(runId, { pullRequest: state({ status: "failed", error: errorText(e) }) });
+      throw e instanceof PublishError ? new ConflictError(e.message) : e;
+    }).finally(() => publishing.delete(runId));
+    publishing.set(runId, work);
+    return work;
+  }
+
+  return { startRun, publishRun, revise, addGuidance, directorChat, sendDirectorChat, deleteRun, editPlan, approve, retry, cancel, pause, resume, capacityProposal, transferCapacity, waitForCleanup, getPreview, configurePreview, listSecrets, revealSecret, saveSecret, deleteSecret, checkMerge, evidenceArtifact, shutdownPreviews: previews.shutdown };
 }
 
 function taskContractPrompt(run: Run, task: Task, structured = true) {
@@ -1727,4 +1770,22 @@ Edit each file so it keeps the intent of both sides and contains no conflict mar
 ${task.description}
 
 Do not run git commands; Orchestra completes the merge. Reply with a one-line summary.`;
+}
+
+function pullRequestTitle(prompt: string) {
+  const line = prompt.split("\n").map((l) => l.replace(/^#+\s*/, "").trim()).find(Boolean) ?? "Orchestra run";
+  return line.length > 100 ? `${line.slice(0, 99).trimEnd()}…` : line;
+}
+
+const REQUIREMENT_LABEL = { satisfied: "Satisfied", failed: "Failed", stale: "Stale", unverified: "Unverified" } as const;
+
+function pullRequestBody(run: Run, evidence: Evidence[], commit: string) {
+  const requirements = run.requirements.map((r) => `- **${REQUIREMENT_LABEL[requirementStatus(r, evidence, commit)]}** \`${r.id}\`: ${r.title}`);
+  return [
+    "## Brief", "", clip(run.prompt, 4000), "",
+    ...(run.report ? ["## Director's verification report", "", clip(run.report, 20_000), ""] : []),
+    ...(requirements.length ? ["## Requirements", "", ...requirements, ""] : []),
+    `Accepted revision \`${commit}\`, checked by Orchestra on the integrated build.`, "",
+    `_Opened by Orchestra from run \`${run.id}\`._`,
+  ].join("\n");
 }

@@ -57,6 +57,7 @@ export function NewRun({ project }: { project?: string }) {
   const [deliveryPath, setDeliveryPath] = useState("");
   const [deliveryError, setDeliveryError] = useState<string | null>(null);
   const [autoContinueOnRateLimit, setAutoContinueOnRateLimit] = useState(false);
+  const [autoPublish, setAutoPublish] = useState(false);
   const [minutes, setMinutes] = useState(120);
   const [calls, setCalls] = useState(40);
   const [notesOpen, setNotesOpen] = useState(false);
@@ -125,6 +126,7 @@ export function NewRun({ project }: { project?: string }) {
     return () => { live = false; };
   }, [workdir]);
   useEffect(() => setAutoContinueOnRateLimit(readStorage(`orchestra.rate-limit.${workdir}`) === "true"), [workdir]);
+  useEffect(() => setAutoPublish(readStorage(`orchestra.auto-publish.${workdir}`) === "true"), [workdir]);
   useEffect(() => {
     let live = true;
     setDelivery(defaultDeliveryPolicy());
@@ -172,9 +174,10 @@ export function NewRun({ project }: { project?: string }) {
       await api("/api/projects/rate-limit", { method: "PUT", body: { workdir: draft.workdir.trim(), rateLimitPolicy: policy } });
       await api("/api/projects/delivery", { method: "PUT", body: { workdir, delivery } });
       const run = await api<Run>("/api/runs", {
-        body: { teamId: selected!.id, prompt: composeBrief(draft), workdir: draft.workdir.trim(), delivery, preview: { enabled: livePreview, command: "" }, checkCommand: checkCommand.trim(), autonomous, autoContinueOnRateLimit, rateLimitPolicy: policy, continuous: autonomous && continuous, limits: { maxDurationMs: minutes * 60_000, maxAgentCalls: calls }, ...((timeouts.agentMs !== DEFAULT_RUN_TIMEOUTS.agentMs || timeouts.checkMs !== DEFAULT_RUN_TIMEOUTS.checkMs) && { timeouts }) },
+        body: { teamId: selected!.id, prompt: composeBrief(draft), workdir: draft.workdir.trim(), delivery, preview: { enabled: livePreview, command: "" }, checkCommand: checkCommand.trim(), autonomous, autoContinueOnRateLimit, autoPublish, rateLimitPolicy: policy, continuous: autonomous && continuous, limits: { maxDurationMs: minutes * 60_000, maxAgentCalls: calls }, ...((timeouts.agentMs !== DEFAULT_RUN_TIMEOUTS.agentMs || timeouts.checkMs !== DEFAULT_RUN_TIMEOUTS.checkMs) && { timeouts }) },
       });
       writeStorage(`orchestra.rate-limit.${workdir}`, String(autoContinueOnRateLimit));
+      writeStorage(`orchestra.auto-publish.${workdir}`, String(autoPublish));
       writeStorage("orchestra.preview", String(livePreview));
       writeStorage("orchestra.run-draft", null, true);
       writeStorage(checkKey(draft.workdir.trim()), checkCommand.trim() || null);
@@ -310,6 +313,10 @@ export function NewRun({ project }: { project?: string }) {
             <label className="autonomy-option">
               <input type="checkbox" checked={livePreview} disabled={busy} onChange={(e) => setLivePreview(e.target.checked)} />
               <span>Keep a live preview running<span className="hint">Watch runnable changes as your team works, with automatic updates before and after checks. Detects Vite, Next.js, Astro and plain HTML; customize the start command in the run. Dependencies are installed in a separate worktree and the server runs with your user permissions.</span></span>
+            </label>
+            <label className="autonomy-option">
+              <input type="checkbox" checked={autoPublish} disabled={busy} onChange={(e) => setAutoPublish(e.target.checked)} />
+              <span>Open a pull request when the run finishes<span className="hint">Pushes the accepted build to its <code>orchestra/…</code> branch on the project’s GitHub remote and opens a pull request into the default branch. Needs the GitHub CLI (<code>gh</code>) signed in. Remembered for this project.</span></span>
             </label>
             </details>
             <details className="option-group" open={notesOpen || !!draft.nonGoals.trim()} onToggle={(e) => setNotesOpen(e.currentTarget.open)}>

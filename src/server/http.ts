@@ -63,6 +63,11 @@ const EmptyBody = z.strictObject({});
 const DemoBody = z.strictObject({ teamId: z.string().min(1).max(100) });
 const DeleteRunBody = z.strictObject({ deleteBranch: z.boolean().default(false) });
 const MergeCheckBody = z.strictObject({ target: z.string().trim().min(1).max(200).optional() });
+// The base branch reaches `gh` argv: keep it to a plain branch name that can't be read as a flag or a revision expression.
+const PublishBody = z.strictObject({
+  base: z.string().trim().min(1).max(200).regex(/^(?!-)(?!refs\/)(?!.*\.\.)(?!.*\/\/)[A-Za-z0-9._/-]+(?<![./])$/, "base must be a branch name").optional(),
+  draft: z.boolean().optional(),
+});
 const Workdir = z.string().trim().min(1).max(1000);
 const PreviewBody = z.strictObject({
   enabled: z.boolean(),
@@ -78,6 +83,7 @@ const RunBody = z.strictObject({
   autonomous: z.boolean().default(false),
   continuous: z.boolean().default(false),
   autoContinueOnRateLimit: z.boolean().default(false),
+  autoPublish: z.boolean().default(false),
   rateLimitPolicy: RateLimitPolicyBody.nullable().optional(),
   // Same bounds as a plan's verify command (see validatePlan): it runs through sh after every task.
   checkCommand: z.string().trim().max(500).regex(/^[^\0\r\n]*$/, "check command must be a single line").default(""),
@@ -466,6 +472,9 @@ export function startServer(opts: {
       },
       "/api/runs/:id/merge-check": {
         POST: route(async (req) => scheduler.checkMerge(idParam(req), (await body(req, MergeCheckBody)).target)),
+      },
+      "/api/runs/:id/publish": {
+        POST: route(async (req) => scheduler.publishRun(idParam(req), await body(req, PublishBody))),
       },
       "/api/runs/:id/diff": {
         GET: route((req) => {

@@ -5,6 +5,7 @@ import { DeliveryOverview } from "../components/DeliveryOverview.tsx";
 import { CapacityTransfers } from "../components/CapacityTransfers.tsx";
 import { DirectorChat } from "../components/DirectorChat.tsx";
 import { MergeReadiness } from "../components/MergeReadiness.tsx";
+import { PullRequest } from "../components/PullRequest.tsx";
 import { DEFAULT_RUN_TIMEOUTS, FINISHED_RUN, isDirector } from "../../shared/types.ts";
 import { RunTimeoutFields } from "../components/RunTimeoutFields.tsx";
 import { api, navigate, setTitle, timeAgo, useEvents } from "../api.ts";
@@ -441,6 +442,7 @@ export function RunPage({ id }: { id: string }) {
             <code>{reviewCommand}</code>
             <CopyButton text={reviewCommand} label="Copy review command" />
           </div>
+          <PullRequest run={run} />
           <MergeReadiness run={run} />
           {tasks.some((t) => t.summary) && (
             <div className="summary-grid">
