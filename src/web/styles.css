@@ -3643,3 +3643,24 @@ progress::-webkit-progress-value {
 .preset-skill-suggestions li { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding-block: 8px; }
 .preset-skill-suggestions li > div { min-width: 0; }
 .preset-skill-suggestions code { display: block; }
+
+.issue-intake {
+  display: grid;
+  gap: 10px;
+}
+.issue-intake > p {
+  margin: 0;
+}
+.issue-intake-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.issue-intake-issues {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 6px;
+  font-size: 0.85rem;
+}

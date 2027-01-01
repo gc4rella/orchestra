@@ -87,6 +87,7 @@ describe("publishing a run", () => {
   let existing: { number: number; url: string } | null = null;
   const github: GitHub = {
     defaultBranch: async () => "main",
+    listIssues: async () => ({ issues: [], full: false }),
     findPullRequest: async () => existing,
     openPullRequest: async (_cwd, input) => {
       opened.push(input);

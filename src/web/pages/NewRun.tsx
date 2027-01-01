@@ -8,6 +8,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import type { Agent, Run, RuntimeInfo, Team, WorkspaceCheck } from "../../shared/types.ts";
 import { api, navigate } from "../api.ts";
 import { FolderPicker } from "../components/FolderPicker.tsx";
+import { IssueIntakeEditor } from "../components/IssueIntake.tsx";
 import { MemoryEditor } from "../components/ProjectMemory.tsx";
 import { TeamEditor } from "../components/TeamEditor.tsx";
 import { Button, FolderIcon, Loading, Notice } from "../components/UI.tsx";
@@ -320,7 +321,7 @@ export function NewRun({ project }: { project?: string }) {
             </label>
             </details>
             <details className="option-group" open={notesOpen || !!draft.nonGoals.trim()} onToggle={(e) => setNotesOpen(e.currentTarget.open)}>
-            <summary>Project notes<span className="hint">{hasFolder ? "Non-goals, how to check this project and project memory" : "Non-goals"}</span></summary>
+            <summary>Project notes<span className="hint">{hasFolder ? "Non-goals, how to check this project, project memory and GitHub issues" : "Non-goals"}</span></summary>
             <label>
               Non-goals
               <span className="hint">What the team should not do. The Director keeps every plan, including continuous improvements, inside these limits.</span>
@@ -350,6 +351,7 @@ export function NewRun({ project }: { project?: string }) {
               </label>
             )}
             {hasFolder && <MemoryEditor key={workdir} workdir={workdir} />}
+            {hasFolder && <IssueIntakeEditor key={`intake-${workdir}`} workdir={workdir} team={selected} checkCommand={checkCommand} limits={{ maxDurationMs: minutes * 60_000, maxAgentCalls: calls }} />}
             </details>
             {/* A required budget field the browser can't reach would block submit silently, so invalid values keep the group open. */}
             <details className="option-group" open={limitsOpen || !budgetValid} onToggle={(e) => setLimitsOpen(e.currentTarget.open)}>

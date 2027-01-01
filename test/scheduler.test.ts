@@ -162,6 +162,8 @@ describe("scheduler", () => {
     for (const f of ["a.txt", "b.txt", "c.txt"]) expect(show(workdir, `${run.branch}:${f}`)).not.toBeNull();
     // user's branch untouched; task branches cleaned up
     expect(show(workdir, "main:a.txt")).toBeNull();
+    // The integration worktree is removed after the run is marked completed; until then `git branch` marks the branch "+".
+    await s.waitForCleanup();
     const branches = Bun.spawnSync(["git", "branch", "--list", "orchestra/*"], { cwd: workdir }).stdout.toString().trim();
     expect(branches).toBe(run.branch);
     expect(events.some((e) => e.type === "log")).toBe(true);

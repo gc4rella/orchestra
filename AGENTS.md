@@ -36,7 +36,8 @@ Before you finish a change, `bun test` and `bun run typecheck` must both pass.
 | `src/server/delivery.ts` | Requirement versions/freshness, profile policy, strategy recommendations and task resource/path overlap |
 | `src/server/artifacts.ts` | Bounded evidence-file capture from disposable worktrees |
 | `src/server/secrets.ts` | Secret validation, local encryption and bounded private preview credential reports |
-| `src/server/github.ts` | Pull requests through the user's signed-in GitHub CLI (`gh`): default branch, find/open/update the run's pull request, GitHub remote URL parsing |
+| `src/server/github.ts` | The user's signed-in GitHub CLI (`gh`): default branch, labeled issues, find/open/update the run's pull request, GitHub remote URL parsing |
+| `src/server/intake.ts` | Issue intake: per project, polls labeled GitHub issues and starts one autonomous, auto-publishing run per issue, one at a time |
 | `src/server/git.ts` | Workspace rules (`inspectWorkspace` decides, `prepareWorkspace` acts), worktrees, commits, candidate publication, input fingerprints and diffs |
 | `src/server/scheduler.ts` | Plan → approve → DAG execution → checked integration candidates → detached acceptance; recovery, checkpoints, budgets and live controls |
 | `scripts/benchmark.ts` | Versioned pinned-source comparisons, explicit paid/native opt-ins, fixed acceptance and retained JSON/CSV results |
@@ -54,6 +55,7 @@ Before you finish a change, `bun test` and `bun run typecheck` must both pass.
 - The task key `integration` is reserved: it would collide with the accepted integration worktree. `validatePlan` must reject it before task paths are created.
 - Orchestra never checks out, resets or merges into the user's branch.
 - Publishing (`publishRun`) pushes only the run's exact accepted commit to `orchestra/<runId>` on the project's remote, never with force: commits on the remote branch the run doesn't have are reported, not overwritten. It then opens or updates that branch's one pull request with `gh`. Values that reach `gh` argv use `--flag=value`; the HTTP base branch is validated as a plain branch name.
+- Issue intake bases its runs on the remote's default branch through `fetchBranch`, which fetches into `refs/orchestra/base/…` only (`--no-write-fetch-head`, `--no-tags`, `--refmap=`), so the user's branches, remote-tracking refs and FETCH_HEAD are untouched.
 - Git's worktree commands (`worktree add/remove/prune`, `branch -D`) are not safe to run concurrently on one repository; candidates all share the basename `integration`. `git.ts` runs them one at a time per repository (`withWorktreeLock`). New worktree helpers must go through it.
 
 **Orchestra commits, agents don't**
@@ -127,6 +129,8 @@ New plans may depend on done task keys only and may not reuse any existing key (
 **Migrations are additive and versioned.** `MIGRATIONS` in `db.ts` runs on top of the v0 `SCHEMA`, tracked in `PRAGMA user_version`, one transaction each. Only add columns with defaults (so an older build still runs on a migrated database) and normalize old JSON in the row mappers (see `normalizePlan`). Never edit a shipped migration; append a new one.
 
 Migration v9 appends project delivery preferences, immutable evidence, invocation events and proposed/accepted/retired lesson records. Run/task delivery checkpoints remain compatible JSON additions with mapper defaults. Preserve migrated history and consumed budgets when changing their shapes.
+
+Migration v14 adds `projects.issue_intake_json` and `project_issues`, the record of every issue intake has taken. A taken issue is never started again unless the user releases it; deleting its run clears `run_id` but keeps the row. Intake starts at most one run per project while an issue run is planning, running, pausing or awaiting approval. The label is the approval: on GitHub only people with triage access can label issues, and the issue text becomes a brief that unsandboxed agents follow.
 
 Migration v12 adds the append-only audit ledger and marks legacy tasks conservatively. Record invocation actor/configuration, purpose, attempt, input revision, prompt/guidance digests, registered/selected skills and actual reported usage. Preserve every task author on retry and capacity transfer; every previous author is excluded from independent reviews. Record task phases, assignments and all review verdicts before advancing. Never credit legacy mixed task usage to the final owner or reset lifetime first-pass history. Missing runtime metrics stay unknown, including gaps in cumulative sessions. First-ready/first-accepted milestones are compatible run-control additions, measured in active time and never backfilled from guesses.
 

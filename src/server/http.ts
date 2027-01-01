@@ -11,6 +11,7 @@ import { startDemo } from "./demo.ts";
 import { diffFiles, inspectWorkspace, listFolders, WorkspaceError } from "./git.ts";
 import { detectRuntimes, probeAgent, type RunAgent } from "./runtimes.ts";
 import { ConflictError, NotFoundError, type Scheduler } from "./scheduler.ts";
+import type { Intake } from "./intake.ts";
 import { ensureSkills, searchSkills, SKILL_ID, SkillError } from "./skills.ts";
 import { SecretBody, SecretError, SecretKey } from "./secrets.ts";
 
@@ -64,11 +65,23 @@ const DemoBody = z.strictObject({ teamId: z.string().min(1).max(100) });
 const DeleteRunBody = z.strictObject({ deleteBranch: z.boolean().default(false) });
 const MergeCheckBody = z.strictObject({ target: z.string().trim().min(1).max(200).optional() });
 // The base branch reaches `gh` argv: keep it to a plain branch name that can't be read as a flag or a revision expression.
+const Workdir = z.string().trim().min(1).max(1000);
+// The label reaches `gh` argv as `--label=…`; GitHub labels are short names.
+const IntakeBody = z.strictObject({
+  workdir: Workdir,
+  intake: z.strictObject({
+    enabled: z.boolean(),
+    label: z.string().trim().min(1).max(50).regex(/^[^\0\r\n,]+$/, "label must be one line without commas"),
+    teamId: z.string().min(1).max(100),
+    checkCommand: z.string().trim().max(500).regex(/^[^\0\r\n]*$/, "check command must be a single line").default(""),
+    limits: LimitsBody,
+  }).nullable(),
+});
+const IntakeIssueBody = z.strictObject({ workdir: Workdir, repository: z.string().min(1).max(300), number: z.number().int().min(1) });
 const PublishBody = z.strictObject({
   base: z.string().trim().min(1).max(200).regex(/^(?!-)(?!refs\/)(?!.*\.\.)(?!.*\/\/)[A-Za-z0-9._/-]+(?<![./])$/, "base must be a branch name").optional(),
   draft: z.boolean().optional(),
 });
-const Workdir = z.string().trim().min(1).max(1000);
 const PreviewBody = z.strictObject({
   enabled: z.boolean(),
   command: z.string().trim().max(1000).regex(/^[^\0\r\n]*$/, "preview command must be a single line").default(""),
@@ -208,9 +221,13 @@ export function publishEvent(server: Server, runId: string, ev: ServerEvent) {
 
 export function startServer(opts: {
   db: Db; scheduler: Scheduler; runAgent: RunAgent; port: number; index?: HTMLBundle; development?: boolean; demoRoot?: string;
-  detectRuntimes?: typeof detectRuntimes; ensureSkills?: typeof ensureSkills; searchSkills?: typeof searchSkills;
+  detectRuntimes?: typeof detectRuntimes; ensureSkills?: typeof ensureSkills; searchSkills?: typeof searchSkills; intake?: Intake;
 }) {
   const { db, scheduler } = opts;
+  const intakeOf = () => {
+    if (!opts.intake) throw new HttpError(503, "Issue intake is not running on this server");
+    return opts.intake;
+  };
   const runtimes = opts.detectRuntimes ?? detectRuntimes;
   const skills = { ensure: opts.ensureSkills ?? ensureSkills, search: opts.searchSkills ?? searchSkills };
   /** Saving an agent installs the skills it was given, so its prompts only ever name skills in the library. */
@@ -296,6 +313,44 @@ export function startServer(opts: {
           }
           db.setLessonStatus(workdir, id, status);
           return { memory: db.getMemory(workdir), lessons: db.listLessons(workdir) };
+        }),
+      },
+      "/api/projects/intake": {
+        GET: route((req) => {
+          const workdir = new URL(req.url).searchParams.get("workdir");
+          if (!workdir) throw new HttpError(400, "workdir is required");
+          return intakeOf().status(workdir);
+        }),
+        PUT: route(async (req) => {
+          const { workdir, intake } = await body(req, IntakeBody);
+          if (intake) {
+            const team = db.getTeam(intake.teamId);
+            if (!team) throw new ConflictError("Pick a team for issue intake: its Director plans each issue's run.");
+            if (!team.memberIds.some((id) => id !== team.directorId)) throw new ConflictError(`Add at least one member to ${team.name} to work under the Director.`);
+            const ws = await inspectWorkspace(workdir);
+            if (ws.kind !== "repo") throw new WorkspaceError(ws.kind === "invalid" ? ws.reason : "Issue intake needs an existing git repository with a GitHub remote");
+          }
+          db.setIssueIntake(workdir, intake);
+          if (intake?.enabled) void intakeOf().poll(workdir);
+          return intakeOf().status(workdir);
+        }),
+      },
+      "/api/projects/intake/poll": {
+        POST: route(async (req) => {
+          const { workdir } = await body(req, z.strictObject({ workdir: Workdir }));
+          await intakeOf().poll(workdir);
+          return intakeOf().status(workdir);
+        }),
+      },
+      "/api/projects/intake/release": {
+        POST: route(async (req) => {
+          const { workdir, repository, number } = await body(req, IntakeIssueBody);
+          const issue = db.listIntakeIssues(workdir).find((i) => i.repository === repository && i.number === number);
+          if (!issue) throw new NotFoundError("Issue intake hasn't taken that issue");
+          const run = issue.runId ? db.getRun(issue.runId) : null;
+          if (run && ["planning", "running", "pausing", "awaiting_approval"].includes(run.status)) throw new ConflictError("Its run is still working. Cancel the run to take the issue again.");
+          db.releaseIntakeIssue(workdir, repository, number);
+          return intakeOf().status(workdir);
         }),
       },
       "/api/projects/memory": {
