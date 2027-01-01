@@ -46,6 +46,8 @@ describe("feedbackToAddress", () => {
     expect(found!.comments.map((c) => c.body)).toEqual(["Human comment", "P1: handle null", "Needs tests"]);
     const prompt = feedbackPrompt(pr, found!, new Map([["lint", "error: x is unused"]]));
     expect(feedbackToAddress(pr, feedback({ comments: [note({ createdAt: pushedAt })] }))).not.toBeNull();
+    // A comment an earlier round already sent isn't sent again, even from the same second as the next push.
+    expect(feedbackToAddress({ ...pr, addressedUntil: pushedAt + 1 }, feedback({ comments: [note({})] }))).toBeNull();
     expect(prompt).toContain("Pull request #5");
     expect(prompt).toContain("- lint (failure): https://github.com/acme/app/actions/runs/1/job/2");
     expect(prompt).toContain("error: x is unused");

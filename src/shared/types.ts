@@ -233,6 +233,8 @@ export type PullRequestState = {
   pushedAt?: number | null;
   /** Automatic rounds spent on CI failures and review comments (see `MAX_FEEDBACK_ROUNDS`). */
   feedbackRounds?: number;
+  /** Newest comment time an automatic round already sent to the team; later rounds only take newer ones. */
+  addressedUntil?: number;
   /** What the last automatic round was about, shown in the workspace. */
   lastFeedback?: string | null;
 };

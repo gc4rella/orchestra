@@ -20,7 +20,8 @@ export function feedbackToAddress(pr: PullRequestState, feedback: PullRequestFee
   if (feedback.checks.some((c) => c.status !== "completed")) return null;
   const failed = feedback.checks.filter((c) => c.conclusion && FAILED.has(c.conclusion));
   const since = pr.pushedAt ?? pr.updatedAt;
-  const comments = feedback.comments.filter((c) => c.trusted && c.createdAt >= since && c.body.trim()
+  const addressed = pr.addressedUntil ?? -Infinity;
+  const comments = feedback.comments.filter((c) => c.trusted && c.createdAt >= since && c.createdAt > addressed && c.body.trim()
     && (c.kind === "inline" || (c.kind === "review" ? c.state === "CHANGES_REQUESTED" || !c.bot : !c.bot)));
   return failed.length || comments.length ? { failed, comments } : null;
 }
@@ -85,7 +86,7 @@ export function createFeedback({ db, scheduler, github, now = Date.now }: {
     }
     const summary = [found.failed.length && `${found.failed.length} failing check${found.failed.length === 1 ? "" : "s"}`, found.comments.length && `${found.comments.length} review comment${found.comments.length === 1 ? "" : "s"}`].filter(Boolean).join(" and ");
     // Count the round before revising, so a failure to revise can't turn into an unbounded retry loop.
-    scheduler.setPullRequest(run.id, { ...pr, feedbackRounds: rounds + 1, lastFeedback: `Round ${rounds + 1} of ${MAX_FEEDBACK_ROUNDS}: ${summary}`, updatedAt: now() });
+    scheduler.setPullRequest(run.id, { ...pr, feedbackRounds: rounds + 1, addressedUntil: Math.max(pr.addressedUntil ?? 0, ...found.comments.map((c) => c.createdAt)), lastFeedback: `Round ${rounds + 1} of ${MAX_FEEDBACK_ROUNDS}: ${summary}`, updatedAt: now() });
     scheduler.revise(run.id, feedbackPrompt(pr, found, logs));
   }
 
