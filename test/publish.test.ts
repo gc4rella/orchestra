@@ -89,6 +89,8 @@ describe("publishing a run", () => {
     defaultBranch: async () => "main",
     listIssues: async () => ({ issues: [], full: false }),
     findPullRequest: async () => existing,
+    pullRequestFeedback: async () => { throw new Error("not followed here"); },
+    failedJobLog: async () => null,
     openPullRequest: async (_cwd, input) => {
       opened.push(input);
       if (existing) return { ...existing, created: false };

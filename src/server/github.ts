@@ -39,6 +39,16 @@ export function parseRemoteRepository(url: string): string | null {
 export type PullRequestRef = { number: number; url: string };
 export const ISSUE_PAGE = 100;
 export type GitHubIssue = { number: number; title: string; body: string; url: string };
+export type PullRequestComment = {
+  kind: "comment" | "review" | "inline"; author: string; bot: boolean; trusted: boolean; body: string; createdAt: number; url: string;
+  state?: string; path?: string; line?: number | null;
+};
+export type PullRequestFeedback = {
+  state: "open" | "merged" | "closed";
+  headSha: string;
+  checks: { name: string; status: string; conclusion: string | null; url: string | null }[];
+  comments: PullRequestComment[];
+};
 
 function pullRequestFrom(url: string): PullRequestRef {
   const match = url.match(/https?:\/\/\S+\/pull\/(\d+)/);
@@ -97,7 +107,44 @@ export function createGitHub(gh = "gh") {
     return { issues, full: items.length >= ISSUE_PAGE };
   }
 
-  return { defaultBranch, findPullRequest, openPullRequest, listIssues };
+  /**
+   * The pull request's state, checks on its head and the comments and reviews on it. `trusted` marks authors with
+   * write access and GitHub Apps installed on the repository: only their words may reach agents.
+   */
+  async function pullRequestFeedback(cwd: string, repository: string, number: number): Promise<PullRequestFeedback> {
+    type User = { login: string; type: string } | null;
+    const pr = await rest<{ state: string; merged: boolean; head: { sha: string } }>(cwd, repository, `pulls/${number}`);
+    const trusted = (user: User, association: string) => user?.type === "Bot" || ["OWNER", "MEMBER", "COLLABORATOR"].includes(association);
+    const [checks, issueComments, reviews, inline] = await Promise.all([
+      rest<{ check_runs: { name: string; status: string; conclusion: string | null; html_url: string | null; details_url: string | null }[] }>(cwd, repository, `commits/${pr.head.sha}/check-runs?per_page=100`),
+      rest<{ user: User; author_association: string; body: string | null; created_at: string; html_url: string }[]>(cwd, repository, `issues/${number}/comments?per_page=100`),
+      rest<{ user: User; author_association: string; body: string | null; state: string; submitted_at: string | null; html_url: string }[]>(cwd, repository, `pulls/${number}/reviews?per_page=100`),
+      rest<{ user: User; author_association: string; body: string; path: string; line: number | null; created_at: string; html_url: string }[]>(cwd, repository, `pulls/${number}/comments?per_page=100`),
+    ]);
+    const comment = (kind: PullRequestComment["kind"], user: User, association: string, body: string | null, at: string | null, url: string, extra: Partial<PullRequestComment> = {}): PullRequestComment => ({
+      kind, author: user?.login ?? "ghost", bot: user?.type === "Bot", trusted: trusted(user, association), body: body ?? "", createdAt: at ? Date.parse(at) : 0, url, ...extra,
+    });
+    return {
+      state: pr.merged ? "merged" : pr.state === "open" ? "open" : "closed",
+      headSha: pr.head.sha,
+      checks: checks.check_runs.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion, url: c.html_url ?? c.details_url })),
+      comments: [
+        ...issueComments.map((c) => comment("comment", c.user, c.author_association, c.body, c.created_at, c.html_url)),
+        ...reviews.map((r) => comment("review", r.user, r.author_association, r.body, r.submitted_at, r.html_url, { state: r.state })),
+        ...inline.map((c) => comment("inline", c.user, c.author_association, c.body, c.created_at, c.html_url, { path: c.path, line: c.line })),
+      ],
+    };
+  }
+
+  /** The failed steps' log of a GitHub Actions job, for a check whose link names one; null otherwise. */
+  async function failedJobLog(cwd: string, repository: string, checkUrl: string | null): Promise<string | null> {
+    const job = checkUrl?.match(/\/actions\/runs\/\d+\/job\/(\d+)/)?.[1];
+    if (!job || repository.split("/").length !== 2) return null;
+    const r = await run(cwd, ["run", "view", `--repo=${repository}`, `--job=${job}`, "--log-failed"]);
+    return r.code === 0 ? r.stdout : null;
+  }
+
+  return { defaultBranch, findPullRequest, openPullRequest, listIssues, pullRequestFeedback, failedJobLog };
 }
 
 export type GitHub = ReturnType<typeof createGitHub>;

@@ -1672,7 +1672,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     const commit = run.acceptedCommit;
     const previous = run.pullRequest;
     const state = (patch: Partial<PullRequestState>): PullRequestState => ({
-      repository: previous?.repository ?? null, number: previous?.number ?? null, url: previous?.url ?? null, base: previous?.base ?? null, commit: previous?.commit ?? null,
+      repository: null, number: null, url: null, base: null, commit: null, ...previous,
       status: "publishing", error: null, ...patch, updatedAt: now(),
     });
     setRun(runId, { pullRequest: state({}) });
@@ -1687,7 +1687,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
       await pushCommit(run.workdir, remote.name, commit, run.branch);
       const pr = await github.openPullRequest(run.workdir, { repository, branch: run.branch, base, title: pullRequestTitle(run.prompt), body: pullRequestBody(mustRun(runId), db.listEvidence(runId), commit, repository), draft: options.draft ?? false });
       log("system", `${pr.created ? "Opened" : "Updated"} pull request #${pr.number} into ${base}: ${pr.url}`);
-      return setRun(runId, { pullRequest: state({ status: "published", repository, number: pr.number, url: pr.url, base, commit }) });
+      return setRun(runId, { pullRequest: state({ status: "published", repository, number: pr.number, url: pr.url, base, commit, pushedAt: now() }) });
     })().catch((e) => {
       log("error", `Publishing the pull request failed: ${errorText(e)}`);
       if (db.getRun(runId)) setRun(runId, { pullRequest: state({ status: "failed", error: errorText(e) }) });
@@ -1697,7 +1697,10 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     return work;
   }
 
-  return { startRun, publishRun, revise, addGuidance, directorChat, sendDirectorChat, deleteRun, editPlan, approve, retry, cancel, pause, resume, capacityProposal, transferCapacity, waitForCleanup, getPreview, configurePreview, listSecrets, revealSecret, saveSecret, deleteSecret, checkMerge, evidenceArtifact, shutdownPreviews: previews.shutdown };
+  /** Records what Orchestra learned about the run's pull request on GitHub (see `feedback.ts`). */
+  const setPullRequest = (runId: string, pullRequest: PullRequestState) => setRun(runId, { pullRequest });
+
+  return { startRun, publishRun, setPullRequest, revise, addGuidance, directorChat, sendDirectorChat, deleteRun, editPlan, approve, retry, cancel, pause, resume, capacityProposal, transferCapacity, waitForCleanup, getPreview, configurePreview, listSecrets, revealSecret, saveSecret, deleteSecret, checkMerge, evidenceArtifact, shutdownPreviews: previews.shutdown };
 }
 
 function taskContractPrompt(run: Run, task: Task, structured = true) {

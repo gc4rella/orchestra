@@ -65,6 +65,8 @@ function fakeGitHub(issues: GitHubIssue[]) {
       return { issues: all.filter((i) => !pulls.includes(i)), full: all.length >= ISSUE_PAGE };
     },
     findPullRequest: async () => null,
+    pullRequestFeedback: async () => { throw new Error("not followed here"); },
+    failedJobLog: async () => null,
     openPullRequest: async (_cwd, input) => { opened.push(input); return { number: 10, url: "https://github.com/acme/app/pull/10", created: true }; },
   };
   return { github, opened, labels };

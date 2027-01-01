@@ -37,6 +37,7 @@ Before you finish a change, `bun test` and `bun run typecheck` must both pass.
 | `src/server/artifacts.ts` | Bounded evidence-file capture from disposable worktrees |
 | `src/server/secrets.ts` | Secret validation, local encryption and bounded private preview credential reports |
 | `src/server/github.ts` | The user's signed-in GitHub CLI (`gh`): default branch, labeled issues, find/open/update the run's pull request, GitHub remote URL parsing |
+| `src/server/feedback.ts` | Follows auto-published runs' pull requests: failing checks and trusted review comments on the pushed revision revise the run, at most `MAX_FEEDBACK_ROUNDS` times |
 | `src/server/intake.ts` | Issue intake: per project, polls labeled GitHub issues and starts one autonomous, auto-publishing run per issue, one at a time |
 | `src/server/git.ts` | Workspace rules (`inspectWorkspace` decides, `prepareWorkspace` acts), worktrees, commits, candidate publication, input fingerprints and diffs |
 | `src/server/scheduler.ts` | Plan → approve → DAG execution → checked integration candidates → detached acceptance; recovery, checkpoints, budgets and live controls |
@@ -82,6 +83,8 @@ Before you finish a change, `bun test` and `bun run typecheck` must both pass.
 **Task skill and UI contracts.** New Director structured output requires contract `skillIds` and `ui`; compatible input parsing permits older plans to omit them. Selected skills must belong to the task's current assignee. Declared UI tasks need selected skills and linked required screenshot-command and independent-review requirements. Keep the generated schema strict and required; use the compatible schema for stored/HTTP inputs. Worker structured handoffs retain decisions/interfaces/blockers/verification/skill claims, with bounded prompt excerpts; worker claims cannot establish acceptance.
 
 **Loop caps are constants in `scheduler.ts`:** `MAX_ITERATIONS` per task attempt, `MAX_RECOVERIES` automatic re-plans per autonomous run, `MAX_FIX_ROUNDS` automatic verification fix rounds per cycle. `MAX_PLAN_RETRIES` extra Director calls when an answer is unusable (failed call, invalid JSON, a plan `validatePlan` rejects); the retry tells the Director why, and a pause or cancel requested meanwhile still wins. Keep every automatic loop bounded. Exhaustion pauses with preserved work; never label unresolved work completed. Explicit user continuation must not reset consumed budgets or counters.
+
+**Pull request feedback is bounded and filtered** (`feedback.ts`). Only runs with `autoPublish` whose pull request shows the exact accepted commit are followed. Act only once every check on that head has finished, and only on feedback newer than the push (`pushedAt`). Comments reach agents only from authors with write access (OWNER, MEMBER, COLLABORATOR) or GitHub Apps; from apps, only inline comments and change requests, never status summaries. Count the round before calling `revise`, stop at `MAX_FEEDBACK_ROUNDS`, stop for good once the pull request is merged or closed, and leave it alone when someone else pushed to its branch.
 
 **Director output is untrusted**
 - `validatePlan` is the gate. It checks the schema, known agents, unknown or self dependencies, duplicate or finished ids, branch-safe ids, the expected stage, and cycles.
