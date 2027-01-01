@@ -37,6 +37,7 @@ export function parseRemoteRepository(url: string): string | null {
 }
 
 export type PullRequestRef = { number: number; url: string };
+export type GitHubIssue = { number: number; title: string; body: string; url: string };
 
 function pullRequestFrom(url: string): PullRequestRef {
   const match = url.match(/https?:\/\/\S+\/pull\/(\d+)/);
@@ -74,7 +75,17 @@ export function createGitHub(gh = "gh") {
     return { ...pullRequestFrom(r.stdout.split("\n").at(-1) ?? ""), created: true };
   }
 
-  return { defaultBranch, findPullRequest, openPullRequest };
+  /** Open issues carrying `label`, oldest first. Pull requests are not issues here. */
+  async function listIssues(cwd: string, repository: string, label: string): Promise<GitHubIssue[]> {
+    const r = await run(cwd, ["issue", "list", `--repo=${repository}`, `--label=${label}`, "--state", "open", "--json", "number,title,body,url", "--limit", "100"]);
+    if (r.code !== 0) throw failure(`The GitHub CLI couldn't list issues on ${repository}`, r);
+    return (JSON.parse(r.stdout || "[]") as GitHubIssue[])
+      .filter((i) => Number.isInteger(i.number) && i.number > 0 && typeof i.url === "string")
+      .map((i) => ({ number: i.number, title: String(i.title ?? ""), body: String(i.body ?? ""), url: i.url }))
+      .sort((a, b) => a.number - b.number);
+  }
+
+  return { defaultBranch, findPullRequest, openPullRequest, listIssues };
 }
 
 export type GitHub = ReturnType<typeof createGitHub>;

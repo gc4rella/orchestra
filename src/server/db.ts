@@ -7,7 +7,7 @@ import { agentStatistics } from "./audit.ts";
 import type { SecretInput } from "./secrets.ts";
 import type { Secret } from "../shared/types.ts";
 import type {
-  Agent, LogEntry, LogKind, Plan, PlanStage, Run, RunStatus, Runtime, Session, Skill, Task, TaskStatus, Team, Usage, RunControl, TaskCheckpoint, RateLimitPolicy, Evidence, AgentEvent, DeliveryPolicy, DirectorChatTurn, AuditRecord, AuditInput,
+  Agent, LogEntry, LogKind, Plan, PlanStage, Run, RunStatus, Runtime, Session, Skill, Task, TaskStatus, Team, Usage, RunControl, TaskCheckpoint, RateLimitPolicy, Evidence, AgentEvent, DeliveryPolicy, DirectorChatTurn, AuditRecord, AuditInput, IssueIntake, IntakeIssue, RunIssue,
 } from "../shared/types.ts";
 
 import { defaultRunControl, defaultTaskCheckpoint, defaultDeliveryPolicy, DEFAULT_RUN_TIMEOUTS } from "../shared/types.ts";
@@ -126,6 +126,13 @@ const MIGRATIONS = [
   // Tokens from calls whose CLI reported no cost (Codex), so a USD total can say it is partial.
   `ALTER TABLE runs ADD COLUMN unpriced_tokens INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE tasks ADD COLUMN unpriced_tokens INTEGER NOT NULL DEFAULT 0;`,
+  // Issue intake: a project's settings, and every issue it has taken so none is started twice (even after its run is deleted).
+  `ALTER TABLE projects ADD COLUMN issue_intake_json TEXT NOT NULL DEFAULT 'null';
+   CREATE TABLE project_issues (
+     workdir TEXT NOT NULL, repository TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, url TEXT NOT NULL,
+     run_id TEXT, error TEXT, created_at INTEGER NOT NULL,
+     PRIMARY KEY (workdir, repository, number)
+   );`,
 ];
 
 function migrate(db: Database) {
@@ -342,6 +349,29 @@ export function openDb(path = join(orchestraHome(), "orchestra.db")) {
       db.query("INSERT INTO projects (workdir, delivery_policy_json, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(workdir) DO UPDATE SET delivery_policy_json = ?2, updated_at = ?3")
         .run(workdir, JSON.stringify(delivery), Date.now());
     },
+    getIssueIntake: (workdir: string): IssueIntake | null =>
+      JSON.parse(db.query<{ issue_intake_json: string }, [string]>("SELECT issue_intake_json FROM projects WHERE workdir = ?").get(workdir)?.issue_intake_json ?? "null"),
+    setIssueIntake: (workdir: string, intake: IssueIntake | null) => {
+      db.query("INSERT INTO projects (workdir, issue_intake_json, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(workdir) DO UPDATE SET issue_intake_json = ?2, updated_at = ?3")
+        .run(workdir, JSON.stringify(intake), Date.now());
+    },
+    listIssueIntakes: (): { workdir: string; intake: IssueIntake }[] =>
+      db.query<{ workdir: string; issue_intake_json: string }, []>("SELECT workdir, issue_intake_json FROM projects WHERE json_extract(issue_intake_json, '$.enabled') = 1 ORDER BY workdir").all()
+        .map((r) => ({ workdir: r.workdir, intake: JSON.parse(r.issue_intake_json) as IssueIntake })),
+    listIntakeIssues: (workdir: string): IntakeIssue[] =>
+      db.query<{ repository: string; number: number; title: string; url: string; run_id: string | null; error: string | null; created_at: number }, [string]>(
+        "SELECT * FROM project_issues WHERE workdir = ? ORDER BY created_at DESC LIMIT 100").all(workdir)
+        .map((r) => ({ repository: r.repository, number: r.number, title: r.title, url: r.url, runId: r.run_id, error: r.error, createdAt: r.created_at })),
+    /** Records that intake takes `issue`; false when it already did. */
+    claimIntakeIssue: (workdir: string, issue: RunIssue): boolean =>
+      db.query("INSERT OR IGNORE INTO project_issues (workdir, repository, number, title, url, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(workdir, issue.repository, issue.number, issue.title, issue.url, Date.now()).changes > 0,
+    settleIntakeIssue: (workdir: string, repository: string, number: number, outcome: { runId: string } | { error: string }) =>
+      db.query("UPDATE project_issues SET run_id = ?, error = ? WHERE workdir = ? AND repository = ? AND number = ?")
+        .run("runId" in outcome ? outcome.runId : null, "error" in outcome ? outcome.error : null, workdir, repository, number),
+    /** Lets intake take the issue again. */
+    releaseIntakeIssue: (workdir: string, repository: string, number: number) =>
+      db.query("DELETE FROM project_issues WHERE workdir = ? AND repository = ? AND number = ?").run(workdir, repository, number).changes > 0,
     recordEvidence: (input: Omit<Evidence, "id" | "createdAt">): Evidence => {
       const evidence: Evidence = { ...input, id: crypto.randomUUID(), createdAt: Date.now() };
       db.query("INSERT INTO evidence (id, run_id, payload_json, created_at) VALUES (?, ?, ?, ?)")
@@ -369,11 +399,11 @@ export function openDb(path = join(orchestraHome(), "orchestra.db")) {
       .map((r) => ({ id: r.id, runId: r.source_run_id, commit: r.source_commit, text: r.text, evidenceIds: JSON.parse(r.evidence_json) as string[], status: r.status, createdAt: r.created_at })),
     setLessonStatus: (workdir: string, id: string, status: "accepted" | "retired") => db.query("UPDATE project_lessons SET status = ? WHERE id = ? AND workdir = ?").run(status, id, workdir).changes > 0,
     createRun: (
-      r: Pick<Run, "id" | "prompt" | "workdir" | "directorAgentId" | "baseCommit" | "branch" | "warning"> & { delivery?: DeliveryPolicy; preview?: Run["preview"]; teamId?: string | null; autonomous?: boolean; continuous?: boolean; autoContinueOnRateLimit?: boolean; rateLimitPolicy?: RateLimitPolicy | null; checkCommand?: string; limits?: Run["limits"]; timeouts?: Run["timeouts"]; autoPublish?: boolean },
+      r: Pick<Run, "id" | "prompt" | "workdir" | "directorAgentId" | "baseCommit" | "branch" | "warning"> & { delivery?: DeliveryPolicy; preview?: Run["preview"]; teamId?: string | null; autonomous?: boolean; continuous?: boolean; autoContinueOnRateLimit?: boolean; rateLimitPolicy?: RateLimitPolicy | null; checkCommand?: string; limits?: Run["limits"]; timeouts?: Run["timeouts"]; autoPublish?: boolean; issue?: RunIssue | null },
     ): Run => {
       db.query(
         "INSERT INTO runs (id, prompt, workdir, team_id, director_agent_id, status, base_commit, branch, warning, autonomous, created_at, control_json) VALUES (?, ?, ?, ?, ?, 'planning', ?, ?, ?, ?, ?, ?)",
-      ).run(r.id, r.prompt, r.workdir, r.teamId ?? null, r.directorAgentId, r.baseCommit, r.branch, r.warning, r.autonomous ? 1 : 0, Date.now(), JSON.stringify({ ...defaultRunControl(), delivery: r.delivery ?? defaultDeliveryPolicy(), acceptedCommit: r.baseCommit, preview: r.preview ?? defaultRunControl().preview, rateLimitPolicy: r.rateLimitPolicy ?? null, continuous: r.continuous ?? false, autoContinueOnRateLimit: r.autoContinueOnRateLimit ?? false, checkCommand: r.checkCommand ?? "", limits: r.limits ?? null, timeouts: r.timeouts ?? { ...DEFAULT_RUN_TIMEOUTS }, autoPublish: r.autoPublish ?? false }));
+      ).run(r.id, r.prompt, r.workdir, r.teamId ?? null, r.directorAgentId, r.baseCommit, r.branch, r.warning, r.autonomous ? 1 : 0, Date.now(), JSON.stringify({ ...defaultRunControl(), delivery: r.delivery ?? defaultDeliveryPolicy(), acceptedCommit: r.baseCommit, preview: r.preview ?? defaultRunControl().preview, rateLimitPolicy: r.rateLimitPolicy ?? null, continuous: r.continuous ?? false, autoContinueOnRateLimit: r.autoContinueOnRateLimit ?? false, checkCommand: r.checkCommand ?? "", limits: r.limits ?? null, timeouts: r.timeouts ?? { ...DEFAULT_RUN_TIMEOUTS }, autoPublish: r.autoPublish ?? false, issue: r.issue ?? null }));
       return getRun(r.id)!;
     },
     transaction: <T>(fn: () => T): T => db.transaction(fn)(),
@@ -392,6 +422,7 @@ export function openDb(path = join(orchestraHome(), "orchestra.db")) {
         db.query("DELETE FROM agent_events WHERE run_id = ?").run(id);
         db.query("DELETE FROM logs WHERE run_id = ?").run(id);
         db.query("DELETE FROM tasks WHERE run_id = ?").run(id);
+        db.query("UPDATE project_issues SET run_id = NULL WHERE run_id = ?").run(id);
         return db.query("DELETE FROM runs WHERE id = ?").run(id).changes > 0;
       })(),
 

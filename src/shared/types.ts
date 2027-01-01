@@ -230,8 +230,24 @@ export type PullRequestState = {
   updatedAt: number;
 };
 
+/** The GitHub issue a run was started for by issue intake. */
+export type RunIssue = { repository: string; number: number; title: string; url: string };
+
+/** A project's standing instruction to start one autonomous run per open GitHub issue carrying `label`. */
+export type IssueIntake = {
+  enabled: boolean;
+  label: string;
+  teamId: string;
+  checkCommand: string;
+  limits: RunLimits;
+};
+/** An issue intake has taken, with the run it started (null once that run is deleted, or when starting failed). */
+export type IntakeIssue = RunIssue & { runId: string | null; error: string | null; createdAt: number };
+export type IntakeStatus = { intake: IssueIntake | null; issues: IntakeIssue[]; lastPolledAt: number | null; error: string | null };
+
 export type RunControl = {
   configuration: string;
+  issue: RunIssue | null;
   /** Push the accepted build and open its pull request when the run completes. */
   autoPublish: boolean;
   pullRequest: PullRequestState | null;
@@ -268,7 +284,7 @@ export type RunControl = {
   history: RunHistory[];
 };
 export const defaultRunControl = (): RunControl => ({
-  configuration: "", autoPublish: false, pullRequest: null,
+  configuration: "", issue: null, autoPublish: false, pullRequest: null,
   delivery: defaultDeliveryPolicy(), requirements: [], acceptedCommit: null, firstRunnable: null, firstAccepted: null, recommendation: null,
   preview: { enabled: false, command: "" },
   rateLimitPolicy: null, quotaWait: null, capacityLimits: [],

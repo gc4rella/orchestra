@@ -59,6 +59,21 @@ export async function pushCommit(repo: string, remote: string, commit: string, b
   throw new WorkspaceError(`git push to ${remote} failed: ${(stderr || stdout).trim().split("\n").slice(-6).join("\n")}`);
 }
 
+/**
+ * Fetches `branch` from `remote` into a private ref (`refs/orchestra/base/...`) and returns its commit. Writes no
+ * FETCH_HEAD or tag, and `--refmap=` stops git updating the remote-tracking branch too, so the user's refs stay as they are.
+ */
+export async function fetchBranch(repo: string, remote: string, branch: string): Promise<string> {
+  if ((await gitTry(repo, "check-ref-format", `refs/heads/${branch}`)).code !== 0 || branch.startsWith("-")) throw new WorkspaceError(`${branch} is not a branch name`);
+  const ref = `refs/orchestra/base/${remote}/${branch}`;
+  const proc = Bun.spawn(["git", "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--quiet", "--", remote, `+refs/heads/${branch}:${ref}`], {
+    cwd: repo, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  });
+  const [stderr, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+  if (code !== 0) throw new WorkspaceError(proc.signalCode ? `git fetch from ${remote} timed out` : `git fetch of ${branch} from ${remote} failed: ${stderr.trim().split("\n").slice(-4).join("\n")}`);
+  return git(repo, "rev-parse", "--verify", `${ref}^{commit}`);
+}
+
 /** A depth-1 clone of a public repository; fails instead of prompting for credentials or hanging. */
 export async function cloneShallow(url: string, dest: string) {
   const proc = Bun.spawn(["git", "clone", "--depth", "1", "--quiet", "--", url, dest], {

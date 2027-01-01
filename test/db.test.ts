@@ -66,7 +66,7 @@ test("a v0 database is migrated in place, keeping its data", () => {
   expect(again.listRuns()).toHaveLength(4);
   again.close();
   const raw = new Database(path);
-  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(13);
+  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(14);
   raw.close();
 });
 
@@ -77,7 +77,7 @@ test("migration 10 keeps chat history, recovers interrupted replies and removes 
   db.updateRun("building", { status: "running", agentCalls: 7, guidance: "Keep the interface" });
   db.close();
   const v9 = new Database(path);
-  v9.exec("ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy; DROP TABLE project_secrets; DROP TABLE director_chat; PRAGMA user_version = 9;");
+  v9.exec("ALTER TABLE projects DROP COLUMN issue_intake_json; DROP TABLE project_issues; ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy; DROP TABLE project_secrets; DROP TABLE director_chat; PRAGMA user_version = 9;");
   v9.close();
   db = openDb(path);
   expect(db.getRun("building")).toMatchObject({ agentCalls: 7, guidance: "Keep the interface" });
@@ -105,7 +105,7 @@ test("migration 11 encrypts project secrets, preserves checkpoints, and isolates
   db.updateRun("building", { agentCalls: 7, activeElapsedMs: 1200 });
   db.close();
   const v10 = new Database(path);
-  v10.exec("ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy; DROP TABLE project_secrets; PRAGMA user_version = 10;");
+  v10.exec("ALTER TABLE projects DROP COLUMN issue_intake_json; DROP TABLE project_issues; ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy; DROP TABLE project_secrets; PRAGMA user_version = 10;");
   v10.close();
   db = openDb(path);
   expect(db.getRun("building")).toMatchObject({ agentCalls: 7, activeElapsedMs: 1200 });
@@ -262,7 +262,7 @@ test("v1 migration preserves state, durable handoffs, and restart checkpoints", 
   let db = openDb(path);
   db.close();
   const previous = new Database(path);
-  previous.exec("ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy; DROP TABLE team_members; DROP TABLE teams; ALTER TABLE runs DROP COLUMN team_id; ALTER TABLE runs DROP COLUMN control_json; ALTER TABLE tasks DROP COLUMN checkpoint_json; ALTER TABLE agents DROP COLUMN skills_json; ALTER TABLE agents DROP COLUMN effort; ALTER TABLE agents DROP COLUMN rate_limit_policy_json; DROP TABLE projects; DROP TABLE settings; DROP TABLE evidence; DROP TABLE agent_events; DROP TABLE project_lessons; DROP TABLE project_secrets; DROP TABLE director_chat; PRAGMA user_version = 1;");
+  previous.exec("DROP TABLE project_issues; ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy; DROP TABLE team_members; DROP TABLE teams; ALTER TABLE runs DROP COLUMN team_id; ALTER TABLE runs DROP COLUMN control_json; ALTER TABLE tasks DROP COLUMN checkpoint_json; ALTER TABLE agents DROP COLUMN skills_json; ALTER TABLE agents DROP COLUMN effort; ALTER TABLE agents DROP COLUMN rate_limit_policy_json; DROP TABLE projects; DROP TABLE settings; DROP TABLE evidence; DROP TABLE agent_events; DROP TABLE project_lessons; DROP TABLE project_secrets; DROP TABLE director_chat; PRAGMA user_version = 1;");
   previous.close();
   db = openDb(path);
   const before = db.getRun("building")!;
@@ -318,7 +318,7 @@ test("migration 12 preserves legacy history and appends immutable invocation and
   db.updateRun("building", { status: "running", agentCalls: 7, activeElapsedMs: 1200, recoveries: 1 });
   db.close();
   const previous = new Database(path);
-  previous.exec("ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy; UPDATE tasks SET checkpoint_json = json_remove(checkpoint_json, '$.attempt'); PRAGMA user_version = 11;");
+  previous.exec("ALTER TABLE projects DROP COLUMN issue_intake_json; DROP TABLE project_issues; ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy; UPDATE tasks SET checkpoint_json = json_remove(checkpoint_json, '$.attempt'); PRAGMA user_version = 11;");
   previous.close();
   db = openDb(path);
   expect(db.getRun("building")).toMatchObject({ agentCalls: 7, activeElapsedMs: 1200, recoveries: 1 });
@@ -350,7 +350,7 @@ test("migration 12 preserves legacy history and appends immutable invocation and
   expect(db.listTaskAudit(task.id)).toEqual([]);
   db.close();
   const raw = new Database(path);
-  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(13);
+  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(14);
   raw.close();
 });
 
@@ -362,7 +362,7 @@ test("migration 13 keeps recorded usage and starts unpriced tokens at zero", () 
   db.addUsage("building", taskId, { costUsd: 0.75, tokens: 300 });
   db.close();
   const previous = new Database(path);
-  previous.exec("ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; PRAGMA user_version = 12;");
+  previous.exec("ALTER TABLE projects DROP COLUMN issue_intake_json; DROP TABLE project_issues; ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens; PRAGMA user_version = 12;");
   previous.close();
   db = openDb(path);
   expect(db.getRun("building")).toMatchObject({ costUsd: 0.75, tokens: 300, unpricedTokens: 0 });
@@ -374,7 +374,7 @@ test("migration 13 keeps recorded usage and starts unpriced tokens at zero", () 
   expect(db.getTask(taskId)).toMatchObject({ costUsd: 0.75, tokens: 340, unpricedTokens: 40 });
   db.close();
   const raw = new Database(path);
-  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(13);
+  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(14);
   raw.close();
 });
 
@@ -506,6 +506,7 @@ test("migration 9 preserves v8 checkpoints and persists delivery contracts, immu
     DROP TABLE audit_records; ALTER TABLE tasks DROP COLUMN audit_legacy;
     ALTER TABLE runs DROP COLUMN unpriced_tokens; ALTER TABLE tasks DROP COLUMN unpriced_tokens;
     DROP TABLE project_secrets; DROP TABLE director_chat;
+    ALTER TABLE projects DROP COLUMN issue_intake_json; DROP TABLE project_issues;
     PRAGMA user_version = 8;
   `);
   v8.close();
@@ -554,6 +555,42 @@ test("migration 9 preserves v8 checkpoints and persists delivery contracts, immu
   expect(db.getMemory("/w")).toBe("Keep the checkout test");
   db.close();
   const raw = new Database(path);
-  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(13);
+  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(14);
+  raw.close();
+});
+
+test("migration 14 keeps projects and starts with no issue intake", () => {
+  const path = join(dir, "intake-v14.db");
+  writeV0(path);
+  let db = openDb(path);
+  db.setMemory("/w", "Keep the checkout test");
+  db.setDeliveryPolicy("/w", { profile: "quality", strategy: "team", maxParallel: 2 });
+  db.close();
+  const previous = new Database(path);
+  previous.exec("ALTER TABLE projects DROP COLUMN issue_intake_json; DROP TABLE project_issues; PRAGMA user_version = 13;");
+  previous.close();
+  db = openDb(path);
+  expect(db.getMemory("/w")).toBe("Keep the checkout test");
+  expect(db.getDeliveryPolicy("/w")).toEqual({ profile: "quality", strategy: "team", maxParallel: 2 });
+  expect(db.getIssueIntake("/w")).toBeNull();
+  expect(db.listIssueIntakes()).toEqual([]);
+  const intake = { enabled: true, label: "orchestra", teamId: "t", checkCommand: "bun test", limits: { maxDurationMs: 60_000, maxAgentCalls: 10 } };
+  db.setIssueIntake("/w", intake);
+  const issue = { repository: "acme/app", number: 3, title: "Fix it", url: "https://github.com/acme/app/issues/3" };
+  expect(db.claimIntakeIssue("/w", issue)).toBe(true);
+  expect(db.claimIntakeIssue("/w", issue)).toBe(false);
+  db.settleIntakeIssue("/w", "acme/app", 3, { runId: "building" });
+  db.close();
+  db = openDb(path);
+  expect(db.listIssueIntakes()).toEqual([{ workdir: "/w", intake }]);
+  expect(db.listIntakeIssues("/w")).toMatchObject([{ ...issue, runId: "building", error: null }]);
+  db.deleteRun("building");
+  expect(db.listIntakeIssues("/w")).toMatchObject([{ number: 3, runId: null }]);
+  expect(db.claimIntakeIssue("/w", issue)).toBe(false);
+  expect(db.releaseIntakeIssue("/w", "acme/app", 3)).toBe(true);
+  expect(db.claimIntakeIssue("/w", issue)).toBe(true);
+  db.close();
+  const raw = new Database(path);
+  expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(14);
   raw.close();
 });

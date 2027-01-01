@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join, sep } from "node:path";
-import type { Agent, LogKind, Plan, PullRequestState, Run, ServerEvent, Task, RateLimitPolicy, QuotaWindow, CheckEvidence, Evidence, DeliveryPolicy, AgentEvent, Handoff, MergeCheck, CapacityLimit, CapacityProposal, CapacityTransfer, DirectorChatTurn, AuditInput, AuditRecord } from "../shared/types.ts";
+import type { Agent, LogKind, Plan, PullRequestState, Run, RunIssue, ServerEvent, Task, RateLimitPolicy, QuotaWindow, CheckEvidence, Evidence, DeliveryPolicy, AgentEvent, Handoff, MergeCheck, CapacityLimit, CapacityProposal, CapacityTransfer, DirectorChatTurn, AuditInput, AuditRecord } from "../shared/types.ts";
 import { DEFAULT_RUN_LIMITS, DEFAULT_RUN_TIMEOUTS, RUN_TIMEOUT_BOUNDS } from "../shared/types.ts";
 import { runCheck as runProjectCheck } from "./checks.ts";
 import type { Db, RunPatch, TaskPatch } from "./db.ts";
@@ -702,7 +702,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     }
   }
 
-  async function startRun(input: { teamId: string; prompt: string; workdir: string; delivery?: DeliveryPolicy; preview?: Run["preview"]; autonomous?: boolean; continuous?: boolean; autoContinueOnRateLimit?: boolean; rateLimitPolicy?: RateLimitPolicy | null; checkCommand?: string; limits?: Run["limits"]; timeouts?: Run["timeouts"]; autoPublish?: boolean }): Promise<Run> {
+  async function startRun(input: { teamId: string; prompt: string; workdir: string; delivery?: DeliveryPolicy; preview?: Run["preview"]; autonomous?: boolean; continuous?: boolean; autoContinueOnRateLimit?: boolean; rateLimitPolicy?: RateLimitPolicy | null; checkCommand?: string; limits?: Run["limits"]; timeouts?: Run["timeouts"]; autoPublish?: boolean; issue?: RunIssue; baseCommit?: string }): Promise<Run> {
     if (input.continuous && !input.autonomous) throw new ConflictError("Continuous improvement requires autonomous execution");
     const timeouts = validateTimeouts(input.timeouts ?? DEFAULT_RUN_TIMEOUTS);
     const delivery = input.delivery ?? db.getDeliveryPolicy(input.workdir);
@@ -712,13 +712,15 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     const director = db.getAgent(team.directorId);
     if (!director) throw new ConflictError(`${team.name} has no Director.`);
     if (!team.memberIds.some((id) => id !== director.id)) throw new ConflictError(`Add at least one member to ${team.name} to work under the Director.`);
-    const { baseCommit, warning } = await prepareWorkspace(input.workdir);
+    const prepared = await prepareWorkspace(input.workdir);
+    // Issue intake starts from the remote's default branch (a verified commit from `fetchBranch`), not the local checkout.
+    const { baseCommit, warning } = input.baseCommit ? { baseCommit: input.baseCommit, warning: null } : prepared;
     const id = crypto.randomUUID().slice(0, 8);
     const branch = `orchestra/${id}`;
     await addWorktree(input.workdir, integrationPath(id), branch, baseCommit);
     const configuration = await configurationFingerprint([director, ...team.memberIds.filter((member) => member !== director.id).flatMap((member) => db.getAgent(member) ?? [])], input.workdir);
     const run = db.createRun({
-      id, prompt: input.prompt, workdir: input.workdir, delivery, preview: input.preview, teamId: team.id, directorAgentId: director.id, baseCommit, branch, warning, autonomous: input.autonomous, continuous: input.continuous, autoContinueOnRateLimit: input.autoContinueOnRateLimit, rateLimitPolicy: input.rateLimitPolicy === undefined ? db.getRateLimitPolicy(input.workdir) : input.rateLimitPolicy, checkCommand: input.checkCommand, limits: input.limits === undefined ? DEFAULT_RUN_LIMITS : input.limits, timeouts, autoPublish: input.autoPublish,
+      id, prompt: input.prompt, workdir: input.workdir, delivery, preview: input.preview, teamId: team.id, directorAgentId: director.id, baseCommit, branch, warning, autonomous: input.autonomous, continuous: input.continuous, autoContinueOnRateLimit: input.autoContinueOnRateLimit, rateLimitPolicy: input.rateLimitPolicy === undefined ? db.getRateLimitPolicy(input.workdir) : input.rateLimitPolicy, checkCommand: input.checkCommand, limits: input.limits === undefined ? DEFAULT_RUN_LIMITS : input.limits, timeouts, autoPublish: input.autoPublish, issue: input.issue,
     });
     setRun(run.id, { status: "planning", configuration });
     void previews.refresh(run.id);
@@ -1683,7 +1685,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
       const base = options.base ?? (previous?.repository === repository ? previous.base : null) ?? await github.defaultBranch(run.workdir, repository);
       if (base === run.branch) throw new ConflictError("Choose the branch the pull request merges into, rather than the run branch");
       await pushCommit(run.workdir, remote.name, commit, run.branch);
-      const pr = await github.openPullRequest(run.workdir, { repository, branch: run.branch, base, title: pullRequestTitle(run.prompt), body: pullRequestBody(mustRun(runId), db.listEvidence(runId), commit), draft: options.draft ?? false });
+      const pr = await github.openPullRequest(run.workdir, { repository, branch: run.branch, base, title: pullRequestTitle(run.prompt), body: pullRequestBody(mustRun(runId), db.listEvidence(runId), commit, repository), draft: options.draft ?? false });
       log("system", `${pr.created ? "Opened" : "Updated"} pull request #${pr.number} into ${base}: ${pr.url}`);
       return setRun(runId, { pullRequest: state({ status: "published", repository, number: pr.number, url: pr.url, base, commit }) });
     })().catch((e) => {
@@ -1779,13 +1781,15 @@ function pullRequestTitle(prompt: string) {
 
 const REQUIREMENT_LABEL = { satisfied: "Satisfied", failed: "Failed", stale: "Stale", unverified: "Unverified" } as const;
 
-function pullRequestBody(run: Run, evidence: Evidence[], commit: string) {
+function pullRequestBody(run: Run, evidence: Evidence[], commit: string, repository: string) {
   const requirements = run.requirements.map((r) => `- **${REQUIREMENT_LABEL[requirementStatus(r, evidence, commit)]}** \`${r.id}\`: ${r.title}`);
   return [
     "## Brief", "", clip(run.prompt, 4000), "",
     ...(run.report ? ["## Director's verification report", "", clip(run.report, 20_000), ""] : []),
     ...(requirements.length ? ["## Requirements", "", ...requirements, ""] : []),
     `Accepted revision \`${commit}\`, checked by Orchestra on the integrated build.`, "",
+    // Merging closes the issue only in its own repository; elsewhere the link still cross-references it.
+    ...(run.issue ? [run.issue.repository === repository ? `Closes #${run.issue.number}` : `For ${run.issue.url}`, ""] : []),
     `_Opened by Orchestra from run \`${run.id}\`._`,
   ].join("\n");
 }
