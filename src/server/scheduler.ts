@@ -48,6 +48,8 @@ function validateTimeouts(timeouts: Run["timeouts"]) {
 
 /** Work → verify → review passes per task attempt; the task fails when the last one still has problems. */
 export const MAX_ITERATIONS = 3;
+/** Cap on a run's accumulated guidance (revisions, notes, pull request feedback); every agent prompt carries it. */
+export const MAX_GUIDANCE = 20_000;
 /** Automatic re-plans after failed tasks in an autonomous run. */
 export const MAX_RECOVERIES = 2;
 /** Verification rounds whose fix tasks run; after that the director only reports what is still open. */
@@ -731,7 +733,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
   /** Guidance accumulates for the whole run; every later agent call receives all of it (see `metered`). */
   function appendGuidance(run: Run, text: string | undefined) {
     const guidance = [run.guidance, text].filter(Boolean).join("\n\n");
-    if (guidance.length > 20_000) throw new ConflictError("Accumulated guidance exceeds 20000 characters");
+    if (guidance.length > MAX_GUIDANCE) throw new ConflictError(`Accumulated guidance exceeds ${MAX_GUIDANCE} characters`);
     return guidance;
   }
 
@@ -1672,7 +1674,7 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     const commit = run.acceptedCommit;
     const previous = run.pullRequest;
     const state = (patch: Partial<PullRequestState>): PullRequestState => ({
-      repository: previous?.repository ?? null, number: previous?.number ?? null, url: previous?.url ?? null, base: previous?.base ?? null, commit: previous?.commit ?? null,
+      repository: null, number: null, url: null, base: null, commit: null, ...previous,
       status: "publishing", error: null, ...patch, updatedAt: now(),
     });
     setRun(runId, { pullRequest: state({}) });
@@ -1684,10 +1686,13 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
       if (!repository) throw new WorkspaceError(`Remote ${remote.name} is not a GitHub repository URL`);
       const base = options.base ?? (previous?.repository === repository ? previous.base : null) ?? await github.defaultBranch(run.workdir, repository);
       if (base === run.branch) throw new ConflictError("Choose the branch the pull request merges into, rather than the run branch");
+      // Feedback counts from the second the push starts (GitHub's timestamps have whole seconds), so a comment made
+      // while the pull request is being updated is still about this revision.
+      const pushedAt = Math.floor(now() / 1000) * 1000;
       await pushCommit(run.workdir, remote.name, commit, run.branch);
       const pr = await github.openPullRequest(run.workdir, { repository, branch: run.branch, base, title: pullRequestTitle(run.prompt), body: pullRequestBody(mustRun(runId), db.listEvidence(runId), commit, repository), draft: options.draft ?? false });
       log("system", `${pr.created ? "Opened" : "Updated"} pull request #${pr.number} into ${base}: ${pr.url}`);
-      return setRun(runId, { pullRequest: state({ status: "published", repository, number: pr.number, url: pr.url, base, commit }) });
+      return setRun(runId, { pullRequest: state({ status: "published", repository, number: pr.number, url: pr.url, base, commit, pushedAt }) });
     })().catch((e) => {
       log("error", `Publishing the pull request failed: ${errorText(e)}`);
       if (db.getRun(runId)) setRun(runId, { pullRequest: state({ status: "failed", error: errorText(e) }) });
@@ -1697,7 +1702,10 @@ export function createScheduler({ db, runAgent, runCheck = runProjectCheck, publ
     return work;
   }
 
-  return { startRun, publishRun, revise, addGuidance, directorChat, sendDirectorChat, deleteRun, editPlan, approve, retry, cancel, pause, resume, capacityProposal, transferCapacity, waitForCleanup, getPreview, configurePreview, listSecrets, revealSecret, saveSecret, deleteSecret, checkMerge, evidenceArtifact, shutdownPreviews: previews.shutdown };
+  /** Records what Orchestra learned about the run's pull request on GitHub (see `feedback.ts`). */
+  const setPullRequest = (runId: string, pullRequest: PullRequestState) => setRun(runId, { pullRequest });
+
+  return { startRun, publishRun, setPullRequest, revise, addGuidance, directorChat, sendDirectorChat, deleteRun, editPlan, approve, retry, cancel, pause, resume, capacityProposal, transferCapacity, waitForCleanup, getPreview, configurePreview, listSecrets, revealSecret, saveSecret, deleteSecret, checkMerge, evidenceArtifact, shutdownPreviews: previews.shutdown };
 }
 
 function taskContractPrompt(run: Run, task: Task, structured = true) {

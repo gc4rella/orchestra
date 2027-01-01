@@ -218,7 +218,8 @@ export type PreviewState = {
 export type RunMilestone = { at: number; elapsedMs: number; commit: string | null; draft?: boolean };
 /** The run's pull request on GitHub, kept while publishing and after it fails so the workspace can show why. */
 export type PullRequestState = {
-  status: "publishing" | "published" | "failed";
+  /** `merged` and `closed` are final: Orchestra stops following the pull request. */
+  status: "publishing" | "published" | "failed" | "merged" | "closed";
   /** `owner/name` (or `host/owner/name`) of the GitHub repository. */
   repository: string | null;
   number: number | null;
@@ -228,6 +229,14 @@ export type PullRequestState = {
   commit: string | null;
   error: string | null;
   updatedAt: number;
+  /** When `commit` was last pushed; only feedback after it is new. */
+  pushedAt?: number | null;
+  /** Automatic rounds spent on CI failures and review comments (see `MAX_FEEDBACK_ROUNDS`). */
+  feedbackRounds?: number;
+  /** Newest comment time an automatic round already sent to the team; later rounds only take newer ones. */
+  addressedUntil?: number;
+  /** What the last automatic round was about, shown in the workspace. */
+  lastFeedback?: string | null;
 };
 
 /** The GitHub issue a run was started for by issue intake. */

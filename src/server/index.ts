@@ -7,6 +7,7 @@ import { runAgent } from "./runtimes.ts";
 import { createScheduler } from "./scheduler.ts";
 import { createGitHub } from "./github.ts";
 import { createIntake } from "./intake.ts";
+import { createFeedback } from "./feedback.ts";
 
 const db = openDb();
 db.failInterrupted();
@@ -23,6 +24,7 @@ const scheduler = createScheduler({
 
 const intake = createIntake({ db, scheduler, github });
 intake.start();
+createFeedback({ db, scheduler, github }).start();
 
 server = startServer({
   db,

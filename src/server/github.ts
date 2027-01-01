@@ -38,7 +38,19 @@ export function parseRemoteRepository(url: string): string | null {
 
 export type PullRequestRef = { number: number; url: string };
 export const ISSUE_PAGE = 100;
+export const FEEDBACK_PAGE = 100;
+export const FEEDBACK_PAGES = 10;
 export type GitHubIssue = { number: number; title: string; body: string; url: string };
+export type PullRequestComment = {
+  kind: "comment" | "review" | "inline"; author: string; bot: boolean; trusted: boolean; body: string; createdAt: number; url: string;
+  state?: string; path?: string; line?: number | null;
+};
+export type PullRequestFeedback = {
+  state: "open" | "merged" | "closed";
+  headSha: string;
+  checks: { name: string; status: string; conclusion: string | null; url: string | null }[];
+  comments: PullRequestComment[];
+};
 
 function pullRequestFrom(url: string): PullRequestRef {
   const match = url.match(/https?:\/\/\S+\/pull\/(\d+)/);
@@ -86,6 +98,20 @@ export function createGitHub(gh = "gh") {
   }
 
   /**
+   * Every page of a list endpoint (`pick` takes the items out of a page), combined. `gh api --paginate` can stop after
+   * the first page, so pages are requested one by one; past `FEEDBACK_PAGES` this fails rather than act on part of it.
+   */
+  async function restAll<P, T>(cwd: string, repository: string, path: string, pick: (page: P) => T[]): Promise<T[]> {
+    const all: T[] = [];
+    for (let page = 1; page <= FEEDBACK_PAGES; page++) {
+      const items = pick(await rest<P>(cwd, repository, `${path}${path.includes("?") ? "&" : "?"}per_page=${FEEDBACK_PAGE}&page=${page}`));
+      all.push(...items);
+      if (items.length < FEEDBACK_PAGE) return all;
+    }
+    throw new PublishError(`${path.split("?")[0]} on ${repository} has more than ${FEEDBACK_PAGES * FEEDBACK_PAGE} entries`);
+  }
+
+  /**
    * One page (from 1) of open issues carrying `label`, oldest first. Pull requests are left out of `issues`, so `full`
    * (the API returned a whole page) is what says whether another page may follow.
    */
@@ -97,7 +123,53 @@ export function createGitHub(gh = "gh") {
     return { issues, full: items.length >= ISSUE_PAGE };
   }
 
-  return { defaultBranch, findPullRequest, openPullRequest, listIssues };
+  /**
+   * The pull request's state, checks on its head and the comments and reviews on it. `trusted` marks authors with
+   * write access and GitHub Apps installed on the repository: only their words may reach agents.
+   */
+  async function pullRequestFeedback(cwd: string, repository: string, number: number): Promise<PullRequestFeedback> {
+    type User = { login: string; type: string } | null;
+    const pr = await rest<{ state: string; merged: boolean; head: { sha: string } }>(cwd, repository, `pulls/${number}`);
+    const trusted = (user: User, association: string) => user?.type === "Bot" || ["OWNER", "MEMBER", "COLLABORATOR"].includes(association);
+    type Check = { name: string; status: string; conclusion: string | null; html_url: string | null; details_url: string | null };
+    type Status = { context: string; state: string; target_url: string | null };
+    const [checks, statuses, issueComments, reviews, inline] = await Promise.all([
+      restAll<{ check_runs: Check[] }, Check>(cwd, repository, `commits/${pr.head.sha}/check-runs`, (p) => p.check_runs),
+      // CI that reports commit statuses instead of check runs; the combined status holds each context's latest state.
+      restAll<{ statuses: Status[] }, Status>(cwd, repository, `commits/${pr.head.sha}/status`, (p) => p.statuses),
+      restAll<{ user: User; author_association: string; body: string | null; created_at: string; html_url: string }[], { user: User; author_association: string; body: string | null; created_at: string; html_url: string }>(cwd, repository, `issues/${number}/comments`, (p) => p),
+      restAll<{ user: User; author_association: string; body: string | null; state: string; submitted_at: string | null; html_url: string }[], { user: User; author_association: string; body: string | null; state: string; submitted_at: string | null; html_url: string }>(cwd, repository, `pulls/${number}/reviews`, (p) => p),
+      restAll<{ user: User; author_association: string; body: string; path: string; line: number | null; created_at: string; html_url: string }[], { user: User; author_association: string; body: string; path: string; line: number | null; created_at: string; html_url: string }>(cwd, repository, `pulls/${number}/comments`, (p) => p),
+    ]);
+    const comment = (kind: PullRequestComment["kind"], user: User, association: string, body: string | null, at: string | null, url: string, extra: Partial<PullRequestComment> = {}): PullRequestComment => ({
+      kind, author: user?.login ?? "ghost", bot: user?.type === "Bot", trusted: trusted(user, association), body: body ?? "", createdAt: at ? Date.parse(at) : 0, url, ...extra,
+    });
+    return {
+      state: pr.merged ? "merged" : pr.state === "open" ? "open" : "closed",
+      headSha: pr.head.sha,
+      checks: [
+        ...checks.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion, url: c.html_url ?? c.details_url })),
+        ...statuses.map((c) => c.state === "pending"
+          ? { name: c.context, status: "in_progress", conclusion: null, url: c.target_url }
+          : { name: c.context, status: "completed", conclusion: c.state === "success" ? "success" : "failure", url: c.target_url }),
+      ],
+      comments: [
+        ...issueComments.map((c) => comment("comment", c.user, c.author_association, c.body, c.created_at, c.html_url)),
+        ...reviews.map((r) => comment("review", r.user, r.author_association, r.body, r.submitted_at, r.html_url, { state: r.state })),
+        ...inline.map((c) => comment("inline", c.user, c.author_association, c.body, c.created_at, c.html_url, { path: c.path, line: c.line })),
+      ],
+    };
+  }
+
+  /** The failed steps' log of a GitHub Actions job, for a check whose link names one; null otherwise. */
+  async function failedJobLog(cwd: string, repository: string, checkUrl: string | null): Promise<string | null> {
+    const job = checkUrl?.match(/\/actions\/runs\/\d+\/job\/(\d+)/)?.[1];
+    if (!job || repository.split("/").length !== 2) return null;
+    const r = await run(cwd, ["run", "view", `--repo=${repository}`, `--job=${job}`, "--log-failed"]);
+    return r.code === 0 ? r.stdout : null;
+  }
+
+  return { defaultBranch, findPullRequest, openPullRequest, listIssues, pullRequestFeedback, failedJobLog };
 }
 
 export type GitHub = ReturnType<typeof createGitHub>;
